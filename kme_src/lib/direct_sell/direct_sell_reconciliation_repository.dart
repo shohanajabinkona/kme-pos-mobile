@@ -505,7 +505,9 @@ class DirectSellReconciliationRepository {
         final rows = await txn.rawQuery(
             "SELECT id, COALESCE(ds_recon_period,'') rp FROM $table WHERE id IN ($placeholders)",
             ids);
-        final byId = {for (final r in rows) r['id'] as int: '${r['rp']'}'};
+        final byId = <int, String>{
+          for (final r in rows) r['id'] as int: "${r['rp']}"
+        };
         if (ids.any((id) => !byId.containsKey(id) || byId[id]!.isNotEmpty)) {
           throw StateError('Direct Sell reconciliation rows changed; rebuild the proposal before posting.');
         }
