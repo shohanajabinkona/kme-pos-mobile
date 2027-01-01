@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import '../common/ledger.dart';
 import '../common/party_due.dart';
+import 'checkout_settlement.dart';
 import '../purchase/grn_repository.dart';
 import 'package:sqflite/sqflite.dart';
 
@@ -155,17 +156,20 @@ class SaleRepository {
   final GlRepository gl;
   final StoreCreditRepository storeCredits;
   final MembershipRepository membership;
+  final DueRepository dueRepository;
   SaleRepository({
     ProductRepository? products,
     VatProfileRepository? vatProfiles,
     GlRepository? gl,
     StoreCreditRepository? storeCredits,
     MembershipRepository? membership,
+    DueRepository? dueRepository,
   })  : products = products ?? ProductRepository(),
         vatProfiles = vatProfiles ?? VatProfileRepository(),
         gl = gl ?? GlRepository(),
         storeCredits = storeCredits ?? StoreCreditRepository(),
-        membership = membership ?? MembershipRepository();
+        membership = membership ?? MembershipRepository(),
+        dueRepository = dueRepository ?? DueRepository();
 
   Future<Database> get _db async => DatabaseHelper.instance.database;
 
@@ -186,6 +190,7 @@ class SaleRepository {
     bool directSell = false,
     List<DueAllocationRequest> selectedDues = const [],
     double? tenderedAmount,
+    bool capTenders = false,
   }) async {
     if (cart.isEmpty) {
       throw ArgumentError('Cart is empty');
@@ -196,11 +201,6 @@ class SaleRepository {
       // ledger, so it blocks rather than silently ignoring the request.
       throw ArgumentError('Store Credit cannot be used on Direct Sell bills.');
     }
-    final hasSecondTender = paymentMethod2 != null && paymentMethod2.isNotEmpty && (paidAmount2 ?? 0) > 0.001;
-    final totalPaidAmount = paidAmount + (hasSecondTender ? paidAmount2! : 0.0);
-    final combinedPaymentMethod = hasSecondTender
-        ? '$paymentMethod (৳${paidAmount.toStringAsFixed(2)}) + $paymentMethod2 (৳${paidAmount2!.toStringAsFixed(2)})'
-        : paymentMethod;
     final db = await _db;
     final now = DateTime.now();
     final dateStr =
@@ -215,30 +215,9 @@ class SaleRepository {
     final name = customerName.trim().isEmpty ? 'Walking Customer' : customerName.trim();
     final phone = customerPhone.trim();
 
-    // Store credit: clamp the requested redemption to what's actually
-    // available and to the bill total -- exact port of the desktop's
-    // `sc_use = min(sc_use_in, sc_avail, net)` (source ~line 8838).
-    // Direct Sell never touches it (guarded above), so it's forced to 0.
+    // Read the available credit before the write transaction. The
+    // redemption itself revalidates the balance inside that transaction.
     final scAvailable = (directSell || phone.isEmpty) ? 0.0 : await storeCredits.availableBalance(phone);
-    final scUse = directSell
-        ? 0.0
-        : [storeCreditRequested < 0 ? 0.0 : storeCreditRequested, scAvailable, total].reduce((a, b) => a < b ? a : b);
-    final combinedPaid = totalPaidAmount + scUse;
-    final due = (total - combinedPaid).clamp(0, double.infinity).toDouble();
-    // Overpayment beyond what's owed (after store credit) becomes a NEW
-    // advance store credit for a named/known customer, same as the
-    // desktop's `_leftover` branch (source ~line 9282) -- never silently
-    // discarded as unbooked "change". An anonymous Walking Customer with
-    // no phone has nowhere to put it, so (matching kme.py exactly) the
-    // whole checkout is refused instead. Direct Sell is the one
-    // exception: kme.py disables the whole leftover/advance mechanism
-    // for it too (source ~line 9172/9281 both read `0.0 if _ds_mode else
-    // ...`) -- an isolated bill's "change" is just change, settled by
-    // hand and reconciled later, not turned into a store credit.
-    final overpayLeftover = (!directSell && (combinedPaid - total) > 0) ? combinedPaid - total : 0.0;
-    if (overpayLeftover > 0.001 && phone.isEmpty && name == 'Walking Customer') {
-      throw ArgumentError('Extra amount entered but no customer selected -- pick a client or use the exact amount.');
-    }
 
     // VAT/AIT: same shop-wide election + checkout-time override kme.py's
     // finalize_sale uses, applied to the bill's final (post-discount)
@@ -249,8 +228,33 @@ class SaleRepository {
     final aitAmt = vatMode == VatMode.exempt ? 0.0 : VatProfileRepository.aitAmount(vatBase, vatProfile);
 
     late String billNo;
+    late CheckoutSettlement settlement;
+    var dueReceiptNo = '';
 
     await db.transaction((txn) async {
+      // Re-read live invoice dues inside the write transaction. The checkout
+      // panel is only a selection hint; a concurrent collection must not be
+      // allowed to make this allocation exceed the current live balance.
+      final openDueRows = directSell
+          ? const <DueInvoiceRow>[]
+          : await dueRepository.openInvoicesWithExecutor(txn, phone: phone, name: name);
+      settlement = CheckoutSettlement.calculate(
+        total: total,
+        customerName: name,
+        customerPhone: phone,
+        paidAmount: paidAmount,
+        paymentMethod: paymentMethod,
+        paidAmount2: paidAmount2,
+        paymentMethod2: paymentMethod2,
+        storeCreditRequested: storeCreditRequested,
+        storeCreditAvailable: scAvailable,
+        openDueRows: openDueRows,
+        selectedDues: selectedDues,
+        directSell: directSell,
+        tenderedAmount: tenderedAmount,
+        capTenders: capTenders,
+      );
+
       // per-day sequence, same meta key scheme as the desktop app
       final seqRow = await txn.query('meta', where: 'key = ?', whereArgs: ['seq:sale:$dayKey']);
       final seq = (seqRow.isEmpty ? 0 : int.tryParse(seqRow.first['value'] as String? ?? '0') ?? 0) + 1;
@@ -271,9 +275,12 @@ class SaleRepository {
         'subtotal': subtotal,
         'discount': discount,
         'total': total,
-        'paid_amount': totalPaidAmount,
-        'due_amount': due,
-        'payment_method': combinedPaymentMethod,
+        'paid_amount': settlement.salePaid,
+        'due_amount': settlement.due,
+        'payment_method': settlement.salePaymentMethod,
+        'tendered_amount': settlement.tendered,
+        'change_amount': settlement.change,
+        'net_due_live': settlement.due,
         'status': 'Completed',
         'sale_mode': directSell ? 'DIRECT_SELL' : 'STOCK_SELL',
         'created_by': createdBy,
@@ -430,11 +437,33 @@ class SaleRepository {
       // both exact ports of finalize_sale's own logic (source
       // ~line 9253-9288), done inside this same transaction so a sale,
       // its credit redemption and any new advance all commit together.
-      if (scUse > 0.001) {
-        await storeCredits.redeem(txn, phone: phone, amount: scUse, billNo: billNo);
+      if (settlement.storeCreditUsed > 0.001) {
+        await storeCredits.redeem(txn, phone: phone, amount: settlement.storeCreditUsed, billNo: billNo);
       }
-      if (overpayLeftover > 0.001) {
-        await storeCredits.createAdvance(txn, customerName: name, phone: phone, amount: overpayLeftover, billNo: billNo);
+      if (settlement.overpayLeftover > 0.001) {
+        await storeCredits.createAdvance(txn, customerName: name, phone: phone, amount: settlement.overpayLeftover, billNo: billNo);
+      }
+
+      // Old-due money is a separate receipt, not part of this bill's
+      // paid_amount. allocated_json is what makes each old invoice's live
+      // due decrease exactly once; sales.due_amount remains immutable.
+      if (settlement.appliedDue > 0.001) {
+        dueReceiptNo = 'DUE-RCT-${now.millisecondsSinceEpoch}-$saleId';
+        final allocationJson = jsonEncode(settlement.allocations
+            .map((a) => {'bill_no': a.billNo, 'applied': a.amount})
+            .toList());
+        await txn.insert('customer_due_collections', {
+          'receipt_no': dueReceiptNo,
+          'date': dateStr,
+          'customer_name': name,
+          'customer_phone': phone,
+          'amount_paid': settlement.appliedDue,
+          'payment_method': settlement.duePaymentMethod,
+          'notes': 'Checkout settlement with $billNo',
+          'due_discount': 0.0,
+          'allocated_json': allocationJson,
+          'created_by': createdBy,
+        });
       }
 
       // GL auto-posting -- ports kme_post_sale_gl's account mapping
@@ -453,20 +482,22 @@ class SaleRepository {
       // enters the main books only later, in bulk, through
       // DirectSellReconciliationRepository.post() (account 1230).
       if (!directSell && vatProfile.autoPostGl) {
-        // Cash/bank lines book the FULL amount actually tendered -- any
-        // part of it beyond the bill was just turned into the advance
-        // credit line below, so nothing here needs capping anymore.
+        // Only the current bill's receipt belongs to the SALE journal.
+        // Old-due cash is posted by its own DUE journal below; excess is an
+        // advance credit, not an additional sale receipt.
         final payLines = <GlLineInput>[
-          if (paidAmount > 0.004) GlLineInput(accountCode: GlRepository.payAcct(paymentMethod), debit: paidAmount, memo: 'Payment - $paymentMethod'),
-          if (hasSecondTender) GlLineInput(accountCode: GlRepository.payAcct(paymentMethod2), debit: paidAmount2!, memo: 'Payment - $paymentMethod2'),
+          if (settlement.bill1 > 0.004)
+            GlLineInput(accountCode: GlRepository.payAcct(paymentMethod), debit: settlement.bill1, memo: 'Payment - $paymentMethod'),
+          if (settlement.bill2 > 0.004)
+            GlLineInput(accountCode: GlRepository.payAcct(paymentMethod2), debit: settlement.bill2, memo: 'Payment - $paymentMethod2'),
+          if (settlement.storeCreditUsed > 0.004)
+            GlLineInput(accountCode: '1220', debit: settlement.storeCreditUsed, memo: 'Store credit redeemed'),
         ];
         final glLines = <GlLineInput>[
           ...payLines,
-          if (due > 0.004) GlLineInput(accountCode: '1210', debit: due, memo: 'Customer due'),
-          if (scUse > 0.004) GlLineInput(accountCode: '1220', debit: scUse, memo: 'Store credit redeemed'),
+          if (settlement.due > 0.004) GlLineInput(accountCode: '1210', debit: settlement.due, memo: 'Customer due'),
           GlLineInput(accountCode: '4110', credit: vatBase, memo: 'Sales revenue (net of VAT)'),
           if (vatAmt > 0.004) GlLineInput(accountCode: '2110', credit: vatAmt, memo: 'VAT collected ($vatMode)'),
-          if (overpayLeftover > 0.004) GlLineInput(accountCode: '1220', credit: overpayLeftover, memo: 'Advance credit created for $billNo'),
           if (cogsTotal > 0.004) GlLineInput(accountCode: '5110', debit: double.parse(cogsTotal.toStringAsFixed(2)), memo: 'Cost of goods sold (FIFO)'),
           if (cogsTotal > 0.004) GlLineInput(accountCode: '1310', credit: double.parse(cogsTotal.toStringAsFixed(2)), memo: 'Inventory relieved'),
         ];
@@ -484,6 +515,26 @@ class SaleRepository {
         if (glResult.ok) {
           await txn.update('sales', {'gl_posted': 1}, where: 'id = ?', whereArgs: [saleId]);
         }
+        if (settlement.appliedDue > 0.004) {
+          final dueGlLines = <GlLineInput>[
+            if (settlement.due1 > 0.004)
+              GlLineInput(accountCode: GlRepository.payAcct(paymentMethod), debit: settlement.due1, memo: 'Due collected - $paymentMethod'),
+            if (settlement.due2 > 0.004)
+              GlLineInput(accountCode: GlRepository.payAcct(paymentMethod2), debit: settlement.due2, memo: 'Due collected - $paymentMethod2'),
+            GlLineInput(accountCode: '1210', credit: settlement.appliedDue, memo: 'Customer due cleared'),
+          ];
+          await gl.postWithExecutor(
+            txn,
+            jdate: dateStr.substring(0, 10),
+            period: dateStr.substring(0, 7),
+            srcType: 'DUE',
+            srcNo: dueReceiptNo,
+            description: 'Due receipt $dueReceiptNo - $name',
+            lines: dueGlLines,
+            createdBy: createdBy,
+            note: 'Checkout settlement with $billNo',
+          );
+        }
         // A failed GL post (should only happen if the chart of accounts
         // itself was somehow corrupted) does NOT roll back the sale --
         // sales_details/stock/VAT are the source of truth either way,
@@ -491,49 +542,97 @@ class SaleRepository {
       }
 
       if (!directSell) {
-        await logLedger(txn, entryType: 'SALE', refNo: billNo, partyType: 'customer', partyName: name, partyPhone: phone,
-            debit: total, credit: totalPaidAmount, dueDelta: due, method: combinedPaymentMethod, note: details, createdBy: createdBy);
-      }
-
-      // Same client-sync intent as kme.py's finalize_sale: create the
-      // client row if it doesn't exist yet (Phase C: full kme_live_due_balance
-      // parity; for now a direct due_amount write keeps the clients list
-      // usable without pulling in the whole rollup/opening-balance logic).
-      // Direct Sell never touches the main client master either (source
-      // ~line 9237: "if cphone and not _ds_mode") -- it's isolated by
-      // design, so a DS customer's due never shows up in Due Manager.
-      if (!directSell && phone.isNotEmpty) {
-        final normalizedPhone = kmeNormalizePhone(phone);
-        final existing = await txn.query(
-          'clients',
-          where: 'phone IN (?,?)',
-          whereArgs: [phone, normalizedPhone],
-          limit: 1,
-        );
-        if (existing.isEmpty) {
-          await txn.insert('clients', {
-            'name': name,
-            'phone': phone,
-            'due_amount': 0,
-            'notes': 'Auto-created from Sale',
-          });
+        // Create a missing phone client, then synchronize the cached balance
+        // from the same rollup used by Due Manager and reports. Direct Sell
+        // deliberately never touches the main client master.
+        if (phone.isNotEmpty) {
+          final normalizedPhone = kmeNormalizePhone(phone);
+          final existing = await txn.query(
+            'clients',
+            where: 'phone IN (?,?)',
+            whereArgs: [phone, normalizedPhone],
+            limit: 1,
+          );
+          if (existing.isEmpty) {
+            await txn.insert('clients', {
+              'name': name,
+              'phone': phone,
+              'due_amount': 0,
+              'notes': 'Auto-created from Sale',
+            });
+          }
         }
-        // Recompute from the rollup instead of adding this bill's due to a
-        // cached counter. This also includes collections, returns and any
-        // opening balance already attached to the customer.
-        await kmeSyncClientDue(txn, phone: phone, name: name);
+        var newLive = 0.0;
+        if (phone.isNotEmpty || (name.isNotEmpty && name != 'Walking Customer')) {
+          newLive = await kmeSyncClientDue(txn, phone: phone, name: name);
+        }
+        final allocationMeta = settlement.allocations
+            .map((a) => {'bill_no': a.billNo, 'applied': a.amount})
+            .toList();
+        await logLedger(
+          txn,
+          entryType: 'SALE',
+          refNo: billNo,
+          partyType: 'customer',
+          partyName: name,
+          partyPhone: phone,
+          debit: total,
+          credit: settlement.salePaid,
+          dueDelta: settlement.due,
+          method: settlement.salePaymentMethod,
+          note: details,
+          createdBy: createdBy,
+          balanceAfter: newLive,
+          meta: {
+            'sale_id': saleId,
+            'split': {
+              'm1': paymentMethod,
+              'p1': settlement.bill1,
+              'm2': paymentMethod2 ?? 'None',
+              'p2': settlement.bill2,
+              'store_credit': settlement.storeCreditUsed,
+            },
+            'due_settlement': settlement.appliedDue,
+            'due_receipt': dueReceiptNo,
+          },
+        );
+        if (settlement.appliedDue > 0.001) {
+          await logLedger(
+            txn,
+            entryType: 'DUE_COLLECTION',
+            refNo: dueReceiptNo,
+            partyType: 'customer',
+            partyName: name,
+            partyPhone: phone,
+            credit: settlement.appliedDue,
+            dueDelta: -settlement.appliedDue,
+            method: settlement.duePaymentMethod,
+            note: 'Checkout settlement with $billNo',
+            createdBy: createdBy,
+            balanceAfter: newLive,
+            meta: {
+              'allocated_invoices': allocationMeta,
+              'via': 'POS_CHECKOUT',
+              'sale_bill': billNo,
+            },
+          );
+        }
       }
     });
 
     return SaleResult(
       billNo,
       total,
-      totalPaidAmount,
-      due,
+      settlement.salePaid,
+      settlement.due,
       vatAmount: vatAmt,
       aitAmount: aitAmt,
-      storeCreditUsed: scUse,
-      advanceCreated: overpayLeftover,
+      storeCreditUsed: settlement.storeCreditUsed,
+      advanceCreated: settlement.overpayLeftover,
+      dueSettled: settlement.appliedDue,
+      dueReceiptNo: dueReceiptNo,
+      tendered: settlement.tendered,
+      change: settlement.change,
     );
   }
 }

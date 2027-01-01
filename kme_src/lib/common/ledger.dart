@@ -21,9 +21,10 @@ Future<void> logLedger(
   String note = '',
   Map<String, Object?> meta = const {},
   String createdBy = 'mobile',
+  double? balanceAfter,
 }) async {
-  double bal = 0;
-  if (partyPhone.isNotEmpty || partyName.isNotEmpty) {
+  var bal = balanceAfter ?? 0.0;
+  if (balanceAfter == null && (partyPhone.isNotEmpty || partyName.isNotEmpty)) {
     bal = await kmeLiveDueBalance(t, phone: partyPhone, name: partyName);
   }
   await t.insert('transaction_ledger', {

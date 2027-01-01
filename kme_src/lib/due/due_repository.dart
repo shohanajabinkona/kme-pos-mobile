@@ -166,13 +166,13 @@ class DueRepository {
           - (returned[bill] ?? 0);
       if (live <= 0.001) continue;
       final rounded = double.parse(live.toStringAsFixed(2));
-      invoiceOpenTotal += rounded;
+      invoiceOpenTotal += live;
       result.add(DueInvoiceRow(
         id: row['id'] as int,
         billNo: bill,
         date: '${row['date'] ?? ''}',
         total: (row['total'] as num?)?.toDouble() ?? 0,
-        paidAmount: (row['paid_amount'] as num?)?.toDouble() ?? 0,
+        paidAmount: ((row['paid_amount'] as num?)?.toDouble() ?? 0) + (allocated[bill] ?? 0),
         liveDue: rounded,
       ));
     }
@@ -221,36 +221,88 @@ class DueRepository {
     required String paymentMethod,
     String notes = '',
     double dueDiscount = 0,
+    String createdBy = 'mobile',
   }) async {
     final db = await _db;
     final now = DateTime.now();
     final dateStr =
-        '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
-    final receiptNo = 'MR-$customerPhone-${now.millisecondsSinceEpoch}';
+        '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')} '
+        '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}:${now.second.toString().padLeft(2, '0')}';
+    final receiptNo = 'DUE-RCT-${now.millisecondsSinceEpoch}-${now.microsecondsSinceEpoch % 1000000}';
     final paid = double.parse(amount.toStringAsFixed(2));
     final disc = double.parse(dueDiscount.toStringAsFixed(2));
+    final phone = kmeNormalizePhone(customerPhone);
+    final name = customerName.trim();
+    if (!amount.isFinite || !dueDiscount.isFinite || amount < 0 || dueDiscount < 0 || paid + disc <= 0) {
+      throw ArgumentError('Valid non-negative amount and discount required');
+    }
+    if (phone.isEmpty && name.isEmpty) {
+      throw ArgumentError('Customer name or phone is required');
+    }
 
     await db.transaction((txn) async {
+      final openRows = await openInvoicesWithExecutor(txn, phone: phone, name: name);
+      // Due Manager applies opening/unlinked due first, then invoices in
+      // chronological order. Checkout uses the opposite display order but
+      // allocates invoices before OPENING, as the desktop does there.
+      final allocationRows = [
+        ...openRows.where((r) => r.isOpening),
+        ...openRows.where((r) => !r.isOpening),
+      ];
+      final live = allocationRows.fold<double>(0, (sum, r) => sum + r.liveDue);
+      if (paid + disc > live + 0.01) {
+        throw ArgumentError('Collection and discount exceed current due (${live.toStringAsFixed(2)})');
+      }
+      var remaining = double.parse((paid + disc).toStringAsFixed(2));
+      final allocations = <DueAllocationRequest>[];
+      for (final row in allocationRows) {
+        if (remaining <= 0.001) break;
+        final take = remaining < row.liveDue ? remaining : row.liveDue;
+        if (take <= 0.001) continue;
+        final rounded = double.parse(take.toStringAsFixed(2));
+        allocations.add(DueAllocationRequest(row.billNo, rounded));
+        remaining = double.parse((remaining - rounded).toStringAsFixed(2));
+      }
+      if (remaining > 0.01) {
+        throw StateError('Due allocation does not reconcile; no collection saved');
+      }
+
       await txn.insert('customer_due_collections', {
         'receipt_no': receiptNo,
         'date': dateStr,
-        'customer_name': customerName,
-        'customer_phone': customerPhone,
+        'customer_name': name,
+        'customer_phone': phone,
         'amount_paid': paid,
         'payment_method': paymentMethod,
         'notes': notes,
         'due_discount': disc,
+        'allocated_json': jsonEncode(allocations
+            .map((a) => {'bill_no': a.billNo, 'applied': a.amount})
+            .toList()),
+        'created_by': createdBy,
       });
 
-      // Keep the clients cache synchronized from the same live-due source
-      // used by Due Manager and reports, including due discounts, returns,
-      // normalized phone variants and opening allocations.
-      if (customerPhone.isNotEmpty || customerName.trim().isNotEmpty) {
-        await kmeSyncClientDue(txn, phone: customerPhone, name: customerName);
-      }
-
-      await logLedger(txn, entryType: 'DUE_COLLECTION', refNo: receiptNo, partyType: 'customer', partyName: customerName, partyPhone: customerPhone,
-          credit: paid, dueDelta: -(paid + disc), dueDiscount: disc, method: paymentMethod, note: notes.isEmpty ? 'Due Collection' : notes);
+      final newLive = await kmeSyncClientDue(txn, phone: phone, name: name);
+      await logLedger(
+        txn,
+        entryType: 'DUE_COLLECTION',
+        refNo: receiptNo,
+        partyType: 'customer',
+        partyName: name,
+        partyPhone: phone,
+        credit: paid,
+        dueDelta: -(paid + disc),
+        dueDiscount: disc,
+        method: paymentMethod,
+        note: notes.isEmpty ? 'Due Collection' : notes,
+        createdBy: createdBy,
+        balanceAfter: newLive,
+        meta: {
+          'allocated_invoices': allocations
+              .map((a) => {'bill_no': a.billNo, 'applied': a.amount})
+              .toList(),
+        },
+      );
 
       final lines = <GlLineInput>[
         if (paid > 0.004) GlLineInput(accountCode: GlRepository.payAcct(paymentMethod), debit: paid, memo: 'Due collected - $paymentMethod'),
@@ -260,12 +312,13 @@ class DueRepository {
       if (lines.length > 1) {
         await GlRepository().postWithExecutor(
           txn,
-          jdate: dateStr,
+          jdate: dateStr.substring(0, 10),
+          period: dateStr.substring(0, 7),
           srcType: 'DUE',
           srcNo: receiptNo,
-          description: 'Due receipt $receiptNo - $customerName',
+          description: 'Due receipt $receiptNo - $name',
           lines: lines,
-          createdBy: 'mobile',
+          createdBy: createdBy,
           note: 'collected ${paid.toStringAsFixed(2)} + waived ${disc.toStringAsFixed(2)}',
         );
       }
