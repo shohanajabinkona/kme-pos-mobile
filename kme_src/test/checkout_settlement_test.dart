@@ -114,6 +114,42 @@ void main() {
     expect(result.overpayLeftover, 10);
   });
 
+  test('Direct Sell overpayment is change, not an advance credit', () {
+    final result = CheckoutSettlement.calculate(
+      total: 100,
+      customerName: 'Direct Sell Client',
+      customerPhone: '01900000000',
+      paidAmount: 150,
+      paymentMethod: 'Cash',
+      storeCreditRequested: 0,
+      storeCreditAvailable: 0,
+      openDueRows: const [],
+      selectedDues: const [],
+      directSell: true,
+      tenderedAmount: 150,
+    );
+    expect(result.amount1, 100);
+    expect(result.salePaid, 100);
+    expect(result.overpayLeftover, 0);
+    expect(result.tendered, 150);
+    expect(result.change, 50);
+    expect(
+      () => CheckoutSettlement.calculate(
+        total: 100,
+        customerName: 'Direct Sell Client',
+        customerPhone: '01900000000',
+        paidAmount: 100,
+        paymentMethod: 'Cash',
+        storeCreditRequested: 1,
+        storeCreditAvailable: 10,
+        openDueRows: const [],
+        selectedDues: const [],
+        directSell: true,
+      ),
+      throwsArgumentError,
+    );
+  });
+
   test('overpayment without a phone cannot create unusable store credit', () {
     expect(
       () => CheckoutSettlement.calculate(

@@ -11,7 +11,9 @@ import '../db/database_helper.dart';
 /// amount entered across the payment-method boxes exceeds the bill
 /// total, the excess becomes a new Open `store_credits` row
 /// (`ADV-{bill_no}`) instead of silently vanishing as unbooked "change"
-/// -- exactly kme.py's own behavior, not a mobile-specific invention.
+/// -- this is the mobile repository's retained APK advance-credit path.
+/// Desktop's normal checkout UI caps tenders at net plus selected dues and
+/// has a final overpayment guard; `capTenders` selects that desktop limit.
 ///
 /// Matching rule: this looks a customer's credit up by PHONE only (the
 /// desktop also falls back to matching by bare name when a customer has

@@ -102,13 +102,14 @@ class SaleResult {
 /// Store credit: `storeCreditRequested` redeems against this customer's
 /// Open balance by phone (`StoreCreditRepository`, FIFO by `id ASC`),
 /// clamped to `min(requested, available, total)` -- ports finalize_sale's
-/// `sc_use` clamp (source ~line 8838). Any overpayment left over once
-/// tenders + redeemed credit exceed the bill total is turned into a NEW
-/// `ADV-{billNo}` Open credit (`createAdvance`) rather than discarded as
-/// unbooked "change" -- ports the `_leftover` branch (source
-/// ~line 9253-9290). For a Walking Customer with no phone, an overpayment
-/// has nowhere to go, so (matching the phone-only mobile lookup) checkout()
-/// throws instead of silently dropping it or creating an unusable credit.
+/// `sc_use` clamp (source ~line 8838). The normal mobile repository path
+/// retains its APK raw-overpayment enhancement: excess becomes a NEW
+/// `ADV-{billNo}` Open credit (`createAdvance`). Desktop's checkout UI caps
+/// tenders at net plus selected dues and has a final overpayment guard;
+/// pass `capTenders: true` to select that limit. Direct Sell always caps at
+/// the current bill and treats excess as change, never as store credit.
+/// Mobile deliberately requires a phone for an overpayment because its
+/// credit lookup is phone-only; desktop's bare-name fallback is not ported.
 /// The GL journal carries this as a
 /// 1220 (Advance from Customers) debit when credit is redeemed and a 1220
 /// credit when a new advance is created, keeping every bill's journal

@@ -103,6 +103,12 @@ void main() {
       tenderedAmount: total + 25,
     );
     expect(directSell.advanceCreated, 0);
+    expect(directSell.paid, total);
+    expect(directSell.change, 25);
+    final directSellRow = (await db.query('sales', where: 'bill_no=?', whereArgs: [directSell.billNo])).single;
+    expect(directSellRow['paid_amount'], total);
+    expect(directSellRow['tendered_amount'], total + 25);
+    expect(directSellRow['change_amount'], 25);
     expect(await db.query('store_credits', where: 'original_bill_no=?', whereArgs: [directSell.billNo]), isEmpty);
     expect((await db.rawQuery('SELECT COUNT(*) c FROM kme_gl_journal')).first['c'] as int, journalsBefore);
     expect((await db.query('products', where: 'code=?', whereArgs: [product.code])).single['stock'] as num, stockBefore);

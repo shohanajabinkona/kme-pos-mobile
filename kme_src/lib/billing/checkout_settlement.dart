@@ -92,6 +92,9 @@ class CheckoutSettlement {
     if (directSell && selectedDues.isNotEmpty) {
       throw ArgumentError('Old-due settlement is not available on Direct Sell bills.');
     }
+    if (directSell && storeCreditRequested > 0.001) {
+      throw ArgumentError('Store Credit cannot be used on Direct Sell bills.');
+    }
 
     final name = customerName.trim().isEmpty ? 'Walking Customer' : customerName.trim();
     final phone = customerPhone.trim();
@@ -131,13 +134,19 @@ class CheckoutSettlement {
         .fold<double>(0, (sum, r) => sum + caps[r.billNo]!));
     final selectedDueTotal = _round2(selectedInvoiceTotal + selectedOpeningTotal);
 
-    // The repository accepts raw amounts so excess can become advance credit.
+    // Normal checkout accepts raw amounts so excess can become advance credit.
     // The desktop UI can request its _calc cap (Amount 2 first, then Amount 1)
-    // when it wants to enforce the on-screen payable limit instead.
+    // when it wants to enforce the on-screen payable limit instead. Direct Sell
+    // always uses that cap because its excess is change, not store credit.
     final remCap = _max0(total - scUse) + selectedDueTotal;
     final rawAmount2 = hasSecond ? paidAmount2! : 0.0;
-    final amount2 = capTenders ? _round2(_min(rawAmount2, remCap)) : _round2(rawAmount2);
-    final amount1 = capTenders
+    // Direct Sell has no old-due settlement or advance-credit track. Its
+    // desktop _calc caps both tender boxes at the current bill, leaving any
+    // physical cash above that amount as change. Normal checkout retains the
+    // APK's explicit raw-overpayment advance path unless capTenders is requested.
+    final cap = capTenders || directSell;
+    final amount2 = cap ? _round2(_min(rawAmount2, remCap)) : _round2(rawAmount2);
+    final amount1 = cap
         ? _round2(_min(paidAmount, _max0(remCap - amount2)))
         : _round2(paidAmount);
     final cashPaid = _round2(amount1 + amount2);

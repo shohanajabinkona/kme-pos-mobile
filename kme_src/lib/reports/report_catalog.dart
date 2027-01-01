@@ -1538,7 +1538,9 @@ final List<ReportDef> reportCatalog = [
         final parsedMonth = parts.length > 1 ? int.tryParse(parts[1]) ?? 1 : 1;
         final month = parsedMonth < 1 ? 1 : parsedMonth > 12 ? 12 : parsedMonth;
         final start = parts.length > 1 ? '$key-01' : '$key-01-01';
-        final endDate = parts.length > 1 ? DateTime(year, month + 1, 0) : DateTime(year, 12, 31);
+        // Use UTC only as a calendar formatter; local midnight converted to
+        // UTC would otherwise move the period end back one day in UTC+6.
+        final endDate = parts.length > 1 ? DateTime.utc(year, month + 1, 0) : DateTime.utc(year, 12, 31);
         final end = endDate.toIso8601String().substring(0, 10);
         // A posted period overlaps the report range when either its start or
         // its end falls inside the range (or the range contains the period).
