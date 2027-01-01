@@ -6,6 +6,7 @@ import '../membership/membership_repository.dart';
 import '../barcode/barcode_resolver.dart';
 import '../common/draggable_fab.dart';
 import '../barcode/scan_screen.dart';
+import '../due/due_repository.dart';
 import 'sale_repository.dart';
 import 'store_credit_repository.dart';
 
@@ -20,11 +21,17 @@ class _BillingScreenState extends State<BillingScreen> {
   final _saleRepo = SaleRepository();
   final _storeCreditRepo = StoreCreditRepository();
   final _membershipRepo = MembershipRepository();
+  final _dueRepo = DueRepository();
   final _cart = <CartLine>[];
   final _nameCtl = TextEditingController(text: 'Walking Customer');
   final _phoneCtl = TextEditingController();
   final _discountCtl = TextEditingController(text: '0');
   final _paidCtl = TextEditingController();
+  final _tenderCtl = TextEditingController();
+  List<DueInvoiceRow> _openDues = [];
+  final Set<String> _selectedDueBills = <String>{};
+  String _dueLookupKey = '';
+  bool _dueLoading = false;
   String _paymentMethod = 'Cash';
   bool _applyVat = true; // kme.py's checkout-time "VAT/TAX সহ" vs "ছাড়া" toggle
   bool _splitTender = false;
@@ -122,6 +129,45 @@ class _BillingScreenState extends State<BillingScreen> {
   double get _subtotal => _cart.fold(0, (s, l) => s + l.lineTotal);
   double get _discount => double.tryParse(_discountCtl.text) ?? 0;
   double get _total => (_subtotal - _discount).clamp(0, double.infinity);
+  double get _selectedDueTotal => _openDues
+      .where((row) => _selectedDueBills.contains(row.billNo))
+      .fold(0, (sum, row) => sum + row.liveDue);
+
+  List<DueAllocationRequest> get _selectedDues => _openDues
+      .where((row) => _selectedDueBills.contains(row.billNo))
+      .map((row) => DueAllocationRequest(row.billNo, row.liveDue))
+      .toList();
+
+  Future<void> _refreshDue() async {
+    if (_directSell) {
+      _dueLookupKey = '';
+      _openDues = const [];
+      _selectedDueBills.clear();
+      if (mounted) setState(() {});
+      return;
+    }
+    final phone = _phoneCtl.text.trim();
+    final name = _nameCtl.text.trim();
+    final key = '$phone|${name.toLowerCase()}';
+    if (key == _dueLookupKey) return;
+    _dueLookupKey = key;
+    _selectedDueBills.clear();
+    if (phone.isEmpty && (name.isEmpty || name == 'Walking Customer')) {
+      _openDues = const [];
+      if (mounted) setState(() => _dueLoading = false);
+      return;
+    }
+    if (mounted) setState(() => _dueLoading = true);
+    try {
+      final rows = await _dueRepo.openInvoices(phone: phone, name: name);
+      if (!mounted || key != _dueLookupKey) return;
+      setState(() => _openDues = rows);
+    } catch (_) {
+      if (mounted && key == _dueLookupKey) setState(() => _openDues = const []);
+    } finally {
+      if (mounted && key == _dueLookupKey) setState(() => _dueLoading = false);
+    }
+  }
 
   Future<void> _addProduct() async {
     final product = await showDialog<Product>(
@@ -204,6 +250,8 @@ class _BillingScreenState extends State<BillingScreen> {
         memberId: _directSell ? 0 : _appliedMemberId,
         memberPlan: _directSell ? '' : _appliedMemberPlan,
         directSell: _directSell,
+        selectedDues: _directSell ? const [] : _selectedDues,
+        tenderedAmount: _tenderCtl.text.trim().isEmpty ? null : double.tryParse(_tenderCtl.text),
       );
       if (!mounted) return;
       await showDialog<void>(
@@ -217,7 +265,9 @@ class _BillingScreenState extends State<BillingScreen> {
             'Due: ৳${result.due.toStringAsFixed(2)}'
             '${_applyVat ? '\nVAT: ৳${result.vatAmount.toStringAsFixed(2)}   AIT: ৳${result.aitAmount.toStringAsFixed(2)} (included in total)' : '\n(VAT/TAX exempted for this bill)'}'
             '${result.storeCreditUsed > 0.004 ? '\nStore credit used: ৳${result.storeCreditUsed.toStringAsFixed(2)}' : ''}'
-            '${result.advanceCreated > 0.004 ? '\nExcess kept as new store credit: ৳${result.advanceCreated.toStringAsFixed(2)}' : ''}',
+            '${result.dueSettled > 0.004 ? '\nOld due receipt: ৳${result.dueSettled.toStringAsFixed(2)} (${result.dueReceiptNo})' : ''}'
+            '${result.advanceCreated > 0.004 ? '\nExcess kept as new store credit: ৳${result.advanceCreated.toStringAsFixed(2)}' : ''}'
+            '${result.change > 0.004 ? '\nChange: ৳${result.change.toStringAsFixed(2)}' : ''}',
           ),
           actions: [
             TextButton(key: const ValueKey('bill-print-a4'), onPressed: () => _billAction(() => invoicePrintA4(result.billNo)), child: const Text('Print A4')),
@@ -234,6 +284,10 @@ class _BillingScreenState extends State<BillingScreen> {
         _discountCtl.text = '0';
         _paidCtl.clear();
         _paidCtl2.clear();
+        _tenderCtl.clear();
+        _openDues = const [];
+        _selectedDueBills.clear();
+        _dueLookupKey = '';
         _splitTender = false;
         _useStoreCredit = false;
         _scUseCtl.clear();
@@ -312,22 +366,81 @@ class _BillingScreenState extends State<BillingScreen> {
                       _appliedMemberId = 0;
                       _appliedMemberPlan = '';
                       _foundMember = null;
+                      _openDues = const [];
+                      _selectedDueBills.clear();
+                      _dueLookupKey = '';
+                    } else {
+                      _dueLookupKey = '';
+                      _refreshDue();
                     }
                   }),
                 ),
                 Row(
                   children: [
-                    Expanded(child: TextField(controller: _nameCtl, decoration: const InputDecoration(labelText: 'Customer name'))),
+                    Expanded(
+                      child: TextField(
+                        controller: _nameCtl,
+                        decoration: const InputDecoration(labelText: 'Customer name'),
+                        onChanged: (_) => _refreshDue(),
+                      ),
+                    ),
                     const SizedBox(width: 8),
                     Expanded(
                       child: TextField(
                         controller: _phoneCtl,
                         decoration: const InputDecoration(labelText: 'Phone'),
-                        onChanged: (_) => _refreshStoreCredit(),
+                        onChanged: (_) {
+                          _refreshStoreCredit();
+                          _refreshDue();
+                        },
                       ),
                     ),
                   ],
                 ),
+                if (!_directSell && (_dueLoading || _openDues.isNotEmpty))
+                  Card(
+                    margin: const EdgeInsets.symmetric(vertical: 4),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                          child: Text(
+                            'Old due / invoices',
+                            style: const TextStyle(fontWeight: FontWeight.bold),
+                          ),
+                        ),
+                        if (_dueLoading) const LinearProgressIndicator(),
+                        for (final row in _openDues)
+                          CheckboxListTile(
+                            key: ValueKey('checkout-due-${row.billNo}'),
+                            contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+                            dense: true,
+                            value: _selectedDueBills.contains(row.billNo),
+                            onChanged: (selected) => setState(() {
+                              if (selected ?? false) {
+                                _selectedDueBills.add(row.billNo);
+                              } else {
+                                _selectedDueBills.remove(row.billNo);
+                              }
+                            }),
+                            title: Text(row.isOpening ? 'OPENING / UNLINKED DUE' : row.billNo),
+                            subtitle: Text(
+                              '${row.isOpening ? 'opening' : row.date} • Due ৳${row.liveDue.toStringAsFixed(2)}'
+                              '${row.isOpening ? '' : ' • Bill ৳${row.total.toStringAsFixed(2)} • Paid ৳${row.paidAmount.toStringAsFixed(2)}'}',
+                            ),
+                          ),
+                        if (_selectedDueTotal > 0.001)
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                            child: Text(
+                              'Selected old due: ৳${_selectedDueTotal.toStringAsFixed(2)}',
+                              style: const TextStyle(fontWeight: FontWeight.bold),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
                 if (!_directSell && _scAvailable > 0.001)
                   Padding(
                     padding: const EdgeInsets.only(top: 4),
@@ -428,7 +541,15 @@ class _BillingScreenState extends State<BillingScreen> {
                   decoration: InputDecoration(
                     labelText: _splitTender
                         ? '1st tender amount'
-                        : 'Paid amount (blank = full ৳${_total.toStringAsFixed(2)})',
+                        : 'Paid amount (blank = full current bill ৳${_total.toStringAsFixed(2)})',
+                  ),
+                ),
+                TextField(
+                  controller: _tenderCtl,
+                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  decoration: const InputDecoration(
+                    labelText: 'Tendered cash (optional; change = tendered - 1st payment)',
+                    hintText: 'Blank uses the 1st payment amount',
                   ),
                 ),
                 SwitchListTile(
@@ -484,7 +605,8 @@ class _BillingScreenState extends State<BillingScreen> {
                 Align(
                   alignment: Alignment.centerRight,
                   child: Text(
-                    'Subtotal: ৳${_subtotal.toStringAsFixed(2)}   Total: ৳${_total.toStringAsFixed(2)}',
+                    'Subtotal: ৳${_subtotal.toStringAsFixed(2)}   Total: ৳${_total.toStringAsFixed(2)}'
+                    '${_selectedDueTotal > 0.001 ? '   Old due selected: ৳${_selectedDueTotal.toStringAsFixed(2)}' : ''}',
                     style: const TextStyle(fontWeight: FontWeight.bold),
                   ),
                 ),

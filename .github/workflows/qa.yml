@@ -52,4 +52,10 @@ jobs:
             echo "### Tests"
             tail -n 350 /tmp/kme-test.log 2>/dev/null || true
           } > /tmp/kme-diagnostics.md
-          gh pr comment 1 --repo shohanajabinkona/kme-pos-mobile --body-file /tmp/kme-diagnostics.md
+          jq -Rs '{body: .}' /tmp/kme-diagnostics.md > /tmp/kme-diagnostics.json
+          curl --fail-with-body -sS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/shohanajabinkona/kme-pos-mobile/issues/1/comments" \
+            --data-binary @/tmp/kme-diagnostics.json
