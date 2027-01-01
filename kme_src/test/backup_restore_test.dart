@@ -10,6 +10,31 @@ import 'package:kme_pos_mobile/staff/session.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+/// Immediate test double for UI flow only. The real SQLite round trip is
+/// covered by the plain test above; this avoids fake-async plugin deadlocks.
+class _FakeBackupRepository extends BackupRepository {
+  _FakeBackupRepository(this.source, this.safety)
+      : super(backupDirectory: p.dirname(source));
+
+  final String source;
+  final String safety;
+  String? restoredPath;
+
+  @override
+  Future<String> createBackup() async => source;
+
+  @override
+  Future<List<BackupFileInfo>> listBackups() async => [
+        BackupFileInfo(source, File(source).lengthSync(), DateTime.now()),
+      ];
+
+  @override
+  Future<RestoreResult> restoreFromFile(String path) async {
+    restoredPath = path;
+    return RestoreResult(p.join(p.dirname(source), 'live.db'), safety);
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   sqfliteFfiInit();
@@ -120,30 +145,17 @@ void main() {
     addTearDown(tester.view.reset);
     KmeSession.instance.signOutToAdmin();
 
-    late String source;
-    await tester.runAsync(() async {
-      final db = await DatabaseHelper.instance.database;
-      await db.update(
-        'meta',
-        {'value': 'UI-BACKUP-SOURCE'},
-        where: 'key = ?',
-        whereArgs: ['backup_marker'],
-      );
-      source = await repository.createBackup();
-      await db.update(
-        'meta',
-        {'value': 'UI-LIVE-CHANGE'},
-        where: 'key = ?',
-        whereArgs: ['backup_marker'],
-      );
-    });
-
+    final source = p.join(temp.path, 'ui-source.db');
+    final safety = p.join(temp.path, 'ui-safety.db');
+    File(source).writeAsStringSync('source');
+    File(safety).writeAsStringSync('safety');
+    final fake = _FakeBackupRepository(source, safety);
     String? sharedPath;
     var exitCalled = false;
     await tester.pumpWidget(
       MaterialApp(
         home: BackupScreen(
-          repository: repository,
+          repository: fake,
           picker: () async => source,
           sharer: (path) async {
             sharedPath = path;
@@ -154,51 +166,26 @@ void main() {
         ),
       ),
     );
-    Future<void> settle() async {
-      for (var i = 0; i < 8; i++) {
-        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 100)));
-        await tester.pump(const Duration(milliseconds: 50));
-      }
-    }
+    await tester.pumpAndSettle();
 
-    await settle();
     await tester.ensureVisible(find.byKey(const Key('backup-now')));
-    await tester.runAsync(() async {
-      tester.widget<FilledButton>(find.byKey(const Key('backup-now'))).onPressed!();
-      await Future<void>.delayed(const Duration(milliseconds: 800));
-    });
-    await tester.pump();
-    await settle();
+    await tester.tap(find.byKey(const Key('backup-now')));
+    await tester.pumpAndSettle();
     expect(find.byKey(const Key('backup-message')), findsOneWidget);
 
     await tester.ensureVisible(find.byKey(const Key('backup-export')));
-    await tester.runAsync(() async {
-      tester.widget<OutlinedButton>(find.byKey(const Key('backup-export'))).onPressed!();
-      await Future<void>.delayed(const Duration(milliseconds: 800));
-    });
-    await tester.pump();
-    await settle();
-    expect(sharedPath, isNotNull);
-    expect(await File(sharedPath!).exists(), isTrue);
+    await tester.tap(find.byKey(const Key('backup-export')));
+    await tester.pumpAndSettle();
+    expect(sharedPath, source);
 
     await tester.ensureVisible(find.byKey(const Key('backup-restore-file')));
-    await tester.runAsync(() async {
-      tester.widget<OutlinedButton>(find.byKey(const Key('backup-restore-file'))).onPressed!();
-      await Future<void>.delayed(const Duration(milliseconds: 500));
-    });
+    await tester.tap(find.byKey(const Key('backup-restore-file')));
     await tester.pumpAndSettle();
     expect(find.text('Confirm Restore'), findsOneWidget);
-    await tester.runAsync(() async {
-      tester.widget<FilledButton>(find.byKey(const Key('confirm-restore'))).onPressed!();
-      await Future<void>.delayed(const Duration(milliseconds: 800));
-    });
-    await tester.pump();
-    await settle();
+    await tester.tap(find.byKey(const Key('confirm-restore')));
+    await tester.pumpAndSettle();
     expect(find.text('Restore complete'), findsOneWidget);
-    await tester.runAsync(() async {
-      final db = await DatabaseHelper.instance.database;
-      expect(await metaValue(db, 'backup_marker'), 'UI-BACKUP-SOURCE');
-    });
+    expect(fake.restoredPath, source);
 
     await tester.tap(find.byKey(const Key('restore-close-restart')));
     await tester.pump();
