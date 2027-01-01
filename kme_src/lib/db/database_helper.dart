@@ -42,18 +42,36 @@ class DatabaseHelper {
   static final DatabaseHelper instance = DatabaseHelper._();
 
   Database? _db;
+  String? _databasePath;
 
   Future<Database> get database async {
     if (_db != null) return _db!;
-    _db = await _open();
-    return _db!;
+    final db = await _open();
+    _db = db;
+    return db;
+  }
+
+  /// The actual SQLite file used by this helper. On Android this is the
+  /// app-private Documents directory returned by path_provider; tests can
+  /// redirect it with [testPath].
+  Future<String> get databasePath async {
+    return _databasePath ??= testPath ??
+        p.join((await getApplicationDocumentsDirectory()).path, 'kme_pos.db');
+  }
+
+  /// Close the shared connection before replacing the database during a
+  /// restore. The next [database] access reopens [databasePath].
+  Future<void> close() async {
+    final db = _db;
+    _db = null;
+    if (db != null) await db.close();
   }
 
   /// Set by tests to use a throw-away database file.
   static String? testPath;
 
   Future<Database> _open() async {
-    final dbPath = testPath ?? p.join((await getApplicationDocumentsDirectory()).path, 'kme_pos.db');
+    final dbPath = await databasePath;
 
     final db = await openDatabase(
       dbPath,

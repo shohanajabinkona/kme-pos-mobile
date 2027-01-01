@@ -8,6 +8,7 @@ import '../common/kme_theme.dart';
 import '../direct_sell/ds_money_screens.dart';
 import '../direct_sell/ds_cancel_bill_screen.dart';
 import '../inventory/inventory_screen.dart';
+import '../license/license_screen.dart';
 import '../purchase/grn_screen.dart';
 import '../repair/repair_screen.dart';
 import '../reports/report_center_screen.dart';
@@ -19,7 +20,9 @@ import '../tools/tools_screens.dart';
 import '../purchase/grn_payment_screen.dart';
 import '../purchase/grn_import_screen.dart';
 import '../staff/staff_screens.dart';
+import '../settings/backup_screen.dart';
 import '../settings/settings_screen.dart';
+import '../settings/system_speed_screen.dart';
 import '../vat/vat_screen.dart';
 import '../warranty/warranty_screen.dart';
 
@@ -138,7 +141,7 @@ Future<void> _exit(BuildContext c) async {
 /// Same menus, same names and same order as the desktop menu bar.
 final List<AppMenu> appMenus = [
   AppMenu('File', [
-    MenuEntry('💾 Backup / Restore / Email', page: () => const SettingsScreen()),
+    MenuEntry('💾 Backup / Restore / Email', page: () => const BackupScreen()),
     MenuEntry('☁ Cloud Sync (Multi-Counter)', page: () => const CloudSyncScreen()),
     MenuEntry('🗃️ Stock Workbench', page: () => const InventoryScreen()),
     const MenuEntry('📄 Quotations / Estimate', report: 'quotations'),
@@ -219,10 +222,10 @@ final List<AppMenu> appMenus = [
     MenuEntry('🏛️ VAT / Mushak · Currency · Language', page: () => const VatScreen()),
     MenuEntry('🏛️ VAT/TAX · Reconciliation · Cash count · Due aging · FX', page: () => const VatScreen()),
     const MenuEntry('📝 Audit Log', report: 'audit_log'),
-    MenuEntry('⚡ System Speed & Auto-Optimize', page: () => const SettingsScreen()),
+    MenuEntry('⚡ System Speed & Auto-Optimize', page: () => const SystemSpeedScreen()),
     MenuEntry('👥 Staff Users & Roles 🔒', page: () => const StaffUsersScreen()),
     MenuEntry('🔄 Switch Staff User', action: switchStaffUser),
-    MenuEntry('🔑 License / Renew', page: () => const SettingsScreen()),
+    MenuEntry('🔑 License / Renew', page: () => const LicenseScreen()),
     MenuEntry('🔒 Lock Admin Now', action: lockAdminNow),
   ]),
   AppMenu('Help', [

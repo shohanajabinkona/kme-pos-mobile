@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
 
+import '../license/license_screen.dart';
 import 'auth_repository.dart';
+import 'backup_screen.dart';
+import 'system_speed_screen.dart';
 
-/// Settings hub. Sections are added module by module; every screen scrolls.
+/// Settings hub. Every destination is a real screen and every screen scrolls.
 class SettingsScreen extends StatelessWidget {
   const SettingsScreen({super.key});
 
@@ -16,7 +19,33 @@ class SettingsScreen extends StatelessWidget {
             leading: const Icon(Icons.lock),
             title: const Text('Change Admin password'),
             subtitle: const Text('ডিফল্ট পাসওয়ার্ড এখান থেকে বদলান'),
-            onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const ChangePasswordScreen())),
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute(builder: (_) => const ChangePasswordScreen()),
+            ),
+          ),
+          ListTile(
+            leading: const Icon(Icons.backup),
+            title: const Text('Backup / Restore / Email'),
+            subtitle: const Text('Verified SQLite backup, restore এবং share/export'),
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute(builder: (_) => const BackupScreen()),
+            ),
+          ),
+          ListTile(
+            leading: const Icon(Icons.verified_user),
+            title: const Text('License / Renew'),
+            subtitle: const Text('Device ID ও নতুন License Key'),
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute(builder: (_) => const LicenseScreen()),
+            ),
+          ),
+          ListTile(
+            leading: const Icon(Icons.speed),
+            title: const Text('System Speed & Auto-Optimize'),
+            subtitle: const Text('SQLite stats, optimize এবং query plans'),
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute(builder: (_) => const SystemSpeedScreen()),
+            ),
           ),
         ],
       ),
@@ -37,6 +66,14 @@ class _ChangePasswordScreenState extends State<ChangePasswordScreen> {
   final _new2 = TextEditingController();
   String? _err;
   bool _busy = false;
+
+  @override
+  void dispose() {
+    _cur.dispose();
+    _new.dispose();
+    _new2.dispose();
+    super.dispose();
+  }
 
   Future<void> _save() async {
     if (_new.text != _new2.text) {
@@ -65,6 +102,7 @@ class _ChangePasswordScreenState extends State<ChangePasswordScreen> {
       body: SingleChildScrollView(
         padding: const EdgeInsets.all(16),
         child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             TextField(controller: _cur, obscureText: true, decoration: const InputDecoration(labelText: 'Current password')),
             TextField(controller: _new, obscureText: true, decoration: const InputDecoration(labelText: 'New password')),

@@ -9,7 +9,7 @@
 1. Desktop-এর KME POS icon-এ double-click করুন।
 2. প্রথমবার হলে License Key চাইবে → Machine ID কপি করে সরবরাহকারীকে দিন → Key বসিয়ে Activate করুন।
 3. Admin password সেট করতে বললে সেট করুন। এই password কোথাও লিখে নিরাপদে রাখুন।
-4. মূল Sales screen খুলবে। দিনের প্রথম চালুতে নিজে থেকে backup হয়।
+4. মূল Sales screen খুলবে। মোবাইলে backup দরকার হলে Settings → Backup / Restore / Email → Backup Now চাপুন; Export করে pen drive/Drive/E-mail-এ রাখুন।
 
 ### 1.2 প্রথম দিনে যে ক্রমে সাজাবেন
 1. Settings → Settings → Company Info: দোকানের নাম, ঠিকানা, মোবাইল, invoice-এর footer ও শর্ত লিখে Save Settings 🔒।
@@ -229,7 +229,7 @@ Service Summary, Warranty vs Paid, AMC & Maintenance, Spare Parts Usage, Technic
 
 ### 13.1 Settings
 - Company Info: নাম, ঠিকানা, মোবাইল, low-stock limit, invoice footer, শর্ত, logo, scanner।
-- License: Machine ID, মেয়াদ, Renew। Admin Password: বদল। Master Data: UoM ও DS payment channel।
+- License: মোবাইল-এ Tools → License / Renew থেকে Device ID ও নতুন Key দিন। মেয়াদ শেষ হলে পরের চালুতে (এবং অ্যাপ খোলা থাকলে hourly re-check-এ) License/Renew screen আসে; home screen খোলে না। Admin Password: বদল। Master Data: UoM ও DS payment channel।
 
 ### 13.2 Health Check
 Check চাপুন। সব OK হলে হিসাব ঠিক। ERROR/WARN এলে screenshot সরবরাহকারীকে পাঠান। Safe Repair আগে নিজে backup নেয়।
@@ -243,19 +243,21 @@ Manual: chat খুলবে, আপনি Send চাপবেন। Automatic:
 ### 13.5 Shop Logo
 Upload (কমপক্ষে 600 pixel চওড়া)। A4-এ আসে, thermal-এ আসে না।
 
-## 14. Backup, Restore ও Email
+## 14. Backup, Restore ও Email (Android mobile)
 
-### 14.1 নিজে থেকে
-দিনের প্রথম চালুতে ও প্রতিবার বন্ধ করলে backup হয়; 3টি daily file থাকে।
+### 14.1 কোথায় data থাকে
+- Live SQLite database: Android app-private Documents folder-এর `kme_pos.db`।
+- Manual backup: একই private Documents folder-এর `kme_backups` folder-এ timestampসহ `.db` file।
+- সাধারণত path `/storage/emulated/0/Android/data/<package>/files/` হয়; exact path Backup Now-এর পরে screen-এ দেখা যায়। Android/data folder file manager-এ দেখা নাও যেতে পারে।
+- মোবাইলে automatic daily backup বা background email করা হয় না। সপ্তাহে অন্তত একবার Export করে আলাদা জায়গায় রাখুন।
 
-### 14.2 হাতে (Settings → Backup)
-- Backup Now: এখনই। Export: pen drive-এ কপি (সপ্তাহে অন্তত একবার করুন)।
-- Restore Selected / Restore File 🔒: .db বা email-এর .zip বেছে ফেরত আনুন; আগে safety copy হয়; software বন্ধ হবে, আবার চালু করুন।
+### 14.2 হাতে (Settings → Backup / Restore / Email)
+- **Backup Now:** live DB-এর SQLite online snapshot তৈরি হয়; integrity ও required tables verify করে saved file আবার query করে দেখা হয়। আগের backup overwrite হয় না।
+- **Export / Email:** latest verified backup Android share sheet-এ খোলে; pen drive, Drive বা email app বেছে file রাখুন।
+- **Restore Selected / Restore File 🔒:** saved `.db` অথবা email-এর `.zip` (ভেতরে ঠিক একটি `.db`) বেছে restore করুন। Admin permission লাগবে। আগে separate `pre_restore_...db` safety copy হয়; restored DB open ও read-back test পাশ হলে success দেখায়, তারপর app বন্ধ করে আবার চালু করুন।
 
-### 14.3 Email
-1. Google Account → Security → 2-Step Verification → App passwords থেকে 16 অক্ষর নিন।
-2. Send to, Sending Gmail, App password → Save email settings → Test email।
-3. Auto-send টিক দিলে দিনের প্রথম backup ও Backup Now-এ email যায়।
+### 14.3 Email / share
+SMTP password বা app password এই mobile screen-এ সংরক্ষণ করা হয় না। Export/Email চাপলে Android-এর installed mail app/share target বেছে নিন। Backup-এ business data ও license information থাকে; private email/location-এই শেয়ার করুন।
 
 ## 15. Software Update (ফাইল থেকে)
 1. সরবরাহকারীর দেওয়া Update ZIP pen drive-এ নিন।

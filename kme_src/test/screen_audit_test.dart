@@ -44,7 +44,9 @@ import 'package:kme_pos_mobile/reports/report_center_screen.dart';
 import 'package:kme_pos_mobile/reports/report_table_screen.dart';
 import 'package:kme_pos_mobile/reports/reports_screen.dart';
 import 'package:kme_pos_mobile/service/service_screens.dart';
+import 'package:kme_pos_mobile/settings/backup_screen.dart';
 import 'package:kme_pos_mobile/settings/settings_screen.dart';
+import 'package:kme_pos_mobile/settings/system_speed_screen.dart';
 import 'package:kme_pos_mobile/sync/sync_engine.dart';
 import 'package:kme_pos_mobile/staff/staff_screens.dart';
 import 'package:kme_pos_mobile/tools/tools_screens.dart';
@@ -96,6 +98,8 @@ final List<AuditScreenCase> _auditCases = <AuditScreenCase>[
   AuditScreenCase('AmcVisitsScreen', () => const AmcVisitsScreen()),
   AuditScreenCase('ServiceSettingsScreen', () => const ServiceSettingsScreen()),
   AuditScreenCase('SettingsScreen', () => const SettingsScreen()),
+  AuditScreenCase('BackupScreen', () => const BackupScreen()),
+  AuditScreenCase('SystemSpeedScreen', () => const SystemSpeedScreen()),
   AuditScreenCase('ChangePasswordScreen', () => const ChangePasswordScreen()),
   AuditScreenCase('StaffUsersScreen', () => const StaffUsersScreen()),
   AuditScreenCase('BooksDoctorScreen', () => const BooksDoctorScreen()),
@@ -122,7 +126,8 @@ Future<void> _settle(WidgetTester t, {int rounds = 6}) async {
 }
 
 Future<void> _pumpScreen(WidgetTester t, Widget screen) async {
-  t.view.physicalSize = const Size(1000, 2400);
+  // 390 x 844 logical pixels: a narrow phone, not a desktop-sized audit.
+  t.view.physicalSize = const Size(390 * 2, 844 * 2);
   t.view.devicePixelRatio = 2;
   addTearDown(t.view.reset);
   await t.pumpWidget(MaterialApp(theme: kmeTheme(), home: screen));
@@ -196,7 +201,7 @@ void main() {
   });
 
   testWidgets('screen audit: application startup gate', (t) async {
-    t.view.physicalSize = const Size(1000, 2400);
+    t.view.physicalSize = const Size(390 * 2, 844 * 2);
     t.view.devicePixelRatio = 2;
     addTearDown(t.view.reset);
     await t.pumpWidget(const app.KmePosApp());

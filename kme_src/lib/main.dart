@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:android_id/android_id.dart';
 import 'package:flutter/material.dart';
 import 'sync/sync_engine.dart';
@@ -13,26 +15,36 @@ void main() {
 }
 
 class KmePosApp extends StatelessWidget {
-  const KmePosApp({super.key});
+  final Kme8LicenseVerifier? licenseVerifier;
+  final Future<String?> Function()? deviceIdProvider;
+
+  const KmePosApp({
+    super.key,
+    this.licenseVerifier,
+    this.deviceIdProvider,
+  });
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'KME POS',
       theme: kmeTheme(),
-      home: const _StartupGate(),
+      home: _StartupGate(
+        licenseVerifier: licenseVerifier,
+        deviceIdProvider: deviceIdProvider,
+      ),
     );
   }
 }
 
-/// Decides whether to show the license screen or the app, by
-/// re-verifying the stored license EVERY launch (not just once at
-/// activation) -- same behavior as kme.py, which calls
-/// kme_verify_key_kme8() on every startup via _kme_db_guard(), so an
-/// expired or device-mismatched key is caught immediately, not only
-/// the first time it's entered.
+/// Decides whether to show the license screen or the app, by re-verifying
+/// the stored license on every launch and periodically while the app is open.
+/// An expired key never leaves the business screens accessible.
 class _StartupGate extends StatefulWidget {
-  const _StartupGate();
+  final Kme8LicenseVerifier? licenseVerifier;
+  final Future<String?> Function()? deviceIdProvider;
+
+  const _StartupGate({this.licenseVerifier, this.deviceIdProvider});
 
   @override
   State<_StartupGate> createState() => _StartupGateState();
@@ -41,6 +53,8 @@ class _StartupGate extends StatefulWidget {
 class _StartupGateState extends State<_StartupGate> {
   bool _loading = true;
   bool _licensed = false;
+  String? _message;
+  Timer? _licenseTimer;
 
   @override
   void initState() {
@@ -48,24 +62,97 @@ class _StartupGateState extends State<_StartupGate> {
     _check();
   }
 
+  @override
+  void dispose() {
+    _licenseTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _startSync() async {
+    try {
+      await CloudSyncEngine.instance.start();
+    } catch (_) {
+      // Licensing and local POS must remain usable if sync is unavailable.
+    }
+  }
+
+  void _scheduleLicenseCheck() {
+    _licenseTimer?.cancel();
+    // Hourly checks cover a license expiring at local midnight without
+    // needing a background service or precise alarm permission.
+    _licenseTimer = Timer.periodic(const Duration(hours: 1), (_) => _check());
+  }
+
   Future<void> _check() async {
-    final db = await DatabaseHelper.instance.database;
-    CloudSyncEngine.instance.start();
-    final rows = await db.query('sys_security', where: 'id = 1', limit: 1);
-    if (rows.isEmpty) {
+    try {
+      final db = await DatabaseHelper.instance.database;
+      if (!mounted) return;
+      final rows = await db.query('sys_security', where: 'id = 1', limit: 1);
+      if (!mounted) return;
+      if (rows.isEmpty) {
+        _licenseTimer?.cancel();
+        _licenseTimer = null;
+        CloudSyncEngine.instance.stop();
+        setState(() {
+          _loading = false;
+          _licensed = false;
+          _message = null;
+        });
+        return;
+      }
+      final storedKey = (rows.first['license_key'] as String?) ?? '';
+      final androidId = (widget.deviceIdProvider != null
+              ? await widget.deviceIdProvider!()
+              : await const AndroidId().getId()) ??
+          '';
+      if (!mounted) return;
+      final id = androidId.toUpperCase();
+      final result = id.isEmpty
+          ? const Kme8Result(false, 'Device ID পাওয়া যায়নি। License/Renew screen থেকে নতুন Key নিন।')
+          : (widget.licenseVerifier != null
+              ? widget.licenseVerifier!(storedKey, id)
+              : verifyKme8Key(storedKey, id));
+      if (!mounted) return;
+      if (result.ok) {
+        setState(() {
+          _loading = false;
+          _licensed = true;
+          _message = null;
+        });
+        unawaited(_startSync());
+        _scheduleLicenseCheck();
+      } else {
+        _licenseTimer?.cancel();
+        _licenseTimer = null;
+        CloudSyncEngine.instance.stop();
+        setState(() {
+          _loading = false;
+          _licensed = false;
+          _message = result.message;
+        });
+      }
+    } catch (e) {
+      if (!mounted) return;
+      _licenseTimer?.cancel();
+      _licenseTimer = null;
+      CloudSyncEngine.instance.stop();
       setState(() {
         _loading = false;
         _licensed = false;
+        _message = 'License check failed: $e';
       });
-      return;
     }
-    final storedKey = (rows.first['license_key'] as String?) ?? '';
-    final androidId = ((await const AndroidId().getId()) ?? '').toUpperCase();
-    final result = verifyKme8Key(storedKey, androidId);
+  }
+
+  void _onLicensed() {
+    if (!mounted) return;
     setState(() {
       _loading = false;
-      _licensed = result.ok;
+      _licensed = true;
+      _message = null;
     });
+    unawaited(_startSync());
+    _scheduleLicenseCheck();
   }
 
   @override
@@ -74,7 +161,12 @@ class _StartupGateState extends State<_StartupGate> {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
     if (!_licensed) {
-      return LicenseScreen(onLicensed: () => setState(() => _licensed = true));
+      return LicenseScreen(
+        onLicensed: _onLicensed,
+        verifier: widget.licenseVerifier,
+        deviceIdProvider: widget.deviceIdProvider,
+        initialMessage: _message,
+      );
     }
     return const HomeShell();
   }

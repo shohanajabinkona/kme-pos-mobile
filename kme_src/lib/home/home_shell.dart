@@ -78,44 +78,49 @@ class HomeShell extends StatelessWidget {
         children: [
           const AppMenuBar(),
           Expanded(
-            child: GridView.count(
-              padding: const EdgeInsets.all(12),
-              crossAxisCount: 3,
-              mainAxisSpacing: 10,
-              crossAxisSpacing: 10,
-              childAspectRatio: 1.05,
-              children: [
-                for (final m in _modules)
-                  Card(
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(10),
-                      onTap: () {
-                        if (m.builder == null) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text('${m.name} -- এই module পরের phase-এ আসবে।')),
-                          );
-                          return;
-                        }
-                        Navigator.of(context).push(MaterialPageRoute(builder: m.builder!));
-                      },
-                      child: Padding(
-                        padding: const EdgeInsets.all(6),
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(m.icon, size: 28, color: KmeColors.accent),
-                            const SizedBox(height: 8),
-                            Text(m.name,
-                                textAlign: TextAlign.center,
-                                maxLines: 3,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500)),
-                          ],
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final narrow = constraints.maxWidth < 500;
+                return GridView.count(
+                  padding: const EdgeInsets.all(12),
+                  crossAxisCount: narrow ? 2 : 3,
+                  mainAxisSpacing: 10,
+                  crossAxisSpacing: 10,
+                  childAspectRatio: narrow ? 0.95 : 1.05,
+                  children: [
+                    for (final m in _modules)
+                      Card(
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(10),
+                          onTap: () {
+                            if (m.builder == null) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(content: Text('${m.name} -- এই module পরের phase-এ আসবে।')),
+                              );
+                              return;
+                            }
+                            Navigator.of(context).push(MaterialPageRoute(builder: m.builder!));
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.all(6),
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Icon(m.icon, size: 28, color: KmeColors.accent),
+                                const SizedBox(height: 8),
+                                Text(m.name,
+                                    textAlign: TextAlign.center,
+                                    maxLines: 3,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500)),
+                              ],
+                            ),
+                          ),
                         ),
                       ),
-                    ),
-                  ),
-              ],
+                  ],
+                );
+              },
             ),
           ),
         ],
