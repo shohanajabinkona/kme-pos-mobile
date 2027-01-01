@@ -267,7 +267,7 @@ class _BackupScreenState extends State<BackupScreen> {
                   border: Border.all(color: Colors.grey.shade400),
                   borderRadius: BorderRadius.circular(8),
                 ),
-                child: SelectableText(_message!),
+                child: SelectableText(_message!, key: const Key('backup-message')),
               ),
             ],
             const SizedBox(height: 16),

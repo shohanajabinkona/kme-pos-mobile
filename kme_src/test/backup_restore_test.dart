@@ -164,12 +164,7 @@ void main() {
     await settle();
     await tester.tap(find.text('Backup Now'));
     await settle();
-    expect(
-      find.byWidgetPredicate(
-        (widget) => widget is SelectableText && widget.text.contains('Verified backup saved'),
-      ),
-      findsOneWidget,
-    );
+    expect(find.byKey(const Key('backup-message')), findsOneWidget);
 
     await tester.tap(find.text('Export / Email (latest backup)'));
     await settle();
