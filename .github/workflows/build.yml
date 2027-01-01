@@ -104,4 +104,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cp kme_pos_mobile/build/app/outputs/flutter-apk/app-release.apk KME-POS-Mobile.apk
-          gh release create "apk-${{ github.run_number }}" KME-POS-Mobile.apk --title "KME POS Mobile APK #${{ github.run_number }}" --notes "Release APK built from main ${{ github.sha }}. See docs/HANDOVER.md." --target "${{ github.sha }}"
+          gh release create "apk-${{ github.run_number }}" KME-POS-Mobile.apk --title "KME POS Mobile APK #${{ github.run_number }}" --notes "Release APK built from ${{ github.ref_name }} at ${{ github.sha }}. See docs/HANDOVER.md." --target "${{ github.sha }}"
