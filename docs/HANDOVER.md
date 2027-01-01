@@ -1,10 +1,10 @@
 # KME POS Mobile — Handover / Closing Document
 
 Read this first. It lets a new developer or AI agent understand the whole project and continue it.
-Last updated: 2026-12-31. State: all planned work finished; 48 automated tests pass; one release APK built.
+Last updated: 2027-01-01. State: active parity branch; latest listed CI runs pass, but device/APK verification is not claimed. See `docs/PARITY_COMPARISON.md` for the binding owner policy and completed-work comparison log.
 
 ## 1. What this is
-Android (Flutter/Dart, Material 3) port of the desktop **KME POS** (`kme_pos_2026_FINAL_v7_69.py`, Python/Tkinter/SQLite, ~40k lines). Data is a **local SQLite database on the phone** (works offline). Owner: Shojib (Bangla/Banglish speaker; UI text is Bangla + English). Rule from the owner: **the mobile app must behave exactly like the desktop** (same forms, same logic, same reports, same accounting).
+Android (Flutter/Dart, Material 3) port of the desktop **KME POS** (`kme_pos_2026_FINAL_v7_68.py`, Python/Tkinter/SQLite). Data is a **local SQLite database on the phone** (works offline). Owner: Shojib (Bangla/Banglish speaker; UI text is Bangla + English). Rule from the owner: desktop v7.68 is the baseline for logic, formulas, and calculations; correct APK-only logic and options are retained, and **no form, sub-form, window, module, or option may be removed**. See `docs/PARITY_COMPARISON.md` for differences and verification.
 
 ## 2. Repository layout
 ```
@@ -20,7 +20,7 @@ docs/                        this file + gap list
 No `android/` folder is committed on purpose: CI runs `flutter create --platforms=android --org com.kmesoftware kme_pos_mobile` and copies `kme_src/{pubspec.yaml,assets,lib,test}` into it. build.yml also raises compileSdk to 36, sets minSdk 23 and adds the CAMERA permission.
 
 ## 3. Hard facts about the working environment (important)
-- The cloud workspace used to write this has **no Flutter/Dart and cannot reach pub.dev**. Compile, analyze and tests run **only in GitHub Actions**. Workflow: `git push origin qa/real-entry` -> watch the QA run -> fix -> merge to `main` (which builds the APK).
+- The cloud workspace used to write this has **no Flutter/Dart and cannot reach pub.dev**. Compile, analyze and tests run **only in GitHub Actions**. Work on the current Arena branch, push that branch, and watch its QA run; do not switch branches or claim a release build from a QA run.
 - A full QA run takes 10–15 minutes. Actions need a working GitHub billing/spending limit (a failed payment once blocked all runs).
 - Secrets: repo secret `KME8_LICENSE_SECRET` is required for the release build (license key checking, same value as the desktop build). **Never write secrets or the default admin password into any file.** The admin password is stored only as a hash in code and is changeable in Settings.
 - Never commit APKs into git; they go to GitHub Releases.
@@ -65,7 +65,7 @@ Pattern used everywhere: a `*_repository.dart` (all SQL + business rules, unit-t
 - Every new document write should also log `logLedger(...)` like the desktop does.
 
 ## 6. Tests (the real-entry rule)
-The owner's rule: **every form is tested with real entries through the real repositories/screens, checking it saves, balances, and is bug-free.** `kme_src/test/*_test.dart` (48 tests): forms, billing, GRN (+ payments + import from Excel/CSV/real PDF), DS money, DS reconciliation (+ purchase panel + return effects), accounts, GL, EOD, staff, menu, print/find, date filters, floating button, tools, sync.
+The owner's rule: **every form is tested with real entries through the real repositories/screens, checking it saves, balances, and is bug-free.** `kme_src/test/*_test.dart`: forms, billing, GRN (+ payments + import from Excel/CSV/real PDF), DS money, DS reconciliation (+ purchase panel + return effects), accounts, GL, EOD, staff, menu, print/find, date filters, floating button, tools, sync. The CI job runs the complete suite; do not hard-code a test count in this handover.
 Test patterns that avoid hangs: use `sqflite_common_ffi` with `DatabaseHelper.testPath`; open/seed the DB with `t.runAsync` *before* pumping widgets; use a `settle` helper (real delay + pump); tall test surface; call a button's `onPressed!()` when a tap misses; pump `SizedBox.shrink()` + 1s at the end to dispose tickers; dispose controllers in `State.dispose`.
 
 ## 7. Cloud sync
@@ -80,15 +80,14 @@ Test patterns that avoid hangs: use `sqflite_common_ffi` with `DatabaseHelper.te
 Camera barcode scanning · WiFi/Bluetooth printers (A4/80mm/58mm) · WhatsApp share · PDF save/share on device · live cloud sync · very old Android versions.
 
 ## 9. Open / next work
-- Cash / AMC / other transaction-ledger types; blocking entries on a closed day.
-- Client opening balances + full client form; stock item form with warranty (partly covered).
-- Real-device fixes from the first field test; background sync (WorkManager).
-- Full list of desktop features vs mobile: `docs/GAP_LIST_desktop_vs_mobile.md`.
+- Focused Direct Sell isolation and store-credit probes/tests.
+- `daily_income`, `pnl`, and `item_profit` formula parity fixtures; the three screen-backed catalog entries are intentional, not missing reports.
+- Real-device fixes and background sync (WorkManager) remain separate from logic parity.
+- `docs/GAP_LIST_desktop_vs_mobile.md` is historical; use `docs/PARITY_COMPARISON.md` for current decisions and do not treat old missing-feature claims as permission to remove APK options.
 
 ## 10. How to continue (checklist)
-1. Read the matching desktop function first (`kme_pos_2026_FINAL_v7_69.py`) — copy its rules exactly.
-2. Design/check the screen (must scroll vertically; search forms need a From–To date range; tables must align header/data).
-3. Repository first, then screen, then a real-entry test in `kme_src/test`.
-4. `git push origin qa/real-entry`; wait for the QA run to be green.
-5. Only then merge to `main`; the push builds the APK and publishes it to GitHub Releases.
-6. Do not rebuild APKs repeatedly — batch work, test, build once.
+1. Read the matching desktop v7.68 function and record the comparison in `docs/PARITY_COMPARISON.md` before changing logic, formula, or calculation.
+2. Preserve every existing form, sub-form, window, module, and option. APK-only correct behavior is retained and labelled as an enhancement.
+3. Repository first, then any required screen work, then a real-entry test in `kme_src/test`.
+4. Work only on the current session branch `arena/7d24b737-kme-pos-mobile`; push that branch and wait for QA to pass.
+5. Do not claim local Flutter tests, device verification, or an APK build unless those checks actually ran. Batch work and build once when a release is requested.
