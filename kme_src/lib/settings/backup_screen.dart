@@ -108,12 +108,12 @@ class _BackupScreenState extends State<BackupScreen> {
 
   Future<String?> _pickFile() async {
     if (widget.picker != null) return widget.picker!();
-    final result = await FilePicker.pickFiles(
+    final files = await FilePicker.pickFiles(
       type: FileType.custom,
       allowedExtensions: ['db', 'zip'],
     );
-    if (result.files.isEmpty) return null;
-    return result.files.first.path;
+    if (files.isEmpty) return null;
+    return files.first.path;
   }
 
   Future<void> _restore(String path) async {

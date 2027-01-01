@@ -8,7 +8,6 @@ import 'package:kme_pos_mobile/settings/backup_repository.dart';
 import 'package:kme_pos_mobile/settings/backup_screen.dart';
 import 'package:kme_pos_mobile/staff/session.dart';
 import 'package:path/path.dart' as p;
-import 'package:sqflite/sqflite.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 void main() {

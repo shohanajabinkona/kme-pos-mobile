@@ -59,7 +59,7 @@ class BackupRepository {
   Future<String> get liveDatabasePath => _helper.databasePath;
 
   Future<String> get defaultBackupDirectory async {
-    if (_backupDirectory != null) return _backupDirectory!;
+    if (_backupDirectory != null) return _backupDirectory;
     final documents = await getApplicationDocumentsDirectory();
     return p.join(documents.path, 'kme_backups');
   }
@@ -227,7 +227,7 @@ class BackupRepository {
       final bytes = await File(zipPath).readAsBytes();
       final archive = ZipDecoder().decodeBytes(bytes);
       final entries = archive.files
-          .where((entry) => !entry.isDirectory && entry.name.toLowerCase().endsWith('.db'))
+          .where((entry) => entry.isFile && entry.name.toLowerCase().endsWith('.db'))
           .toList();
       if (entries.length != 1) {
         throw const BackupException('ZIP-এর ভেতরে ঠিক একটি .db file থাকতে হবে।');
@@ -263,6 +263,7 @@ class BackupRepository {
       if (db != null) await db.close();
     }
     await inspectDatabase(staging);
+    return staging;
   }
 
   /// Restore a .db or a ZIP containing exactly one .db file.
