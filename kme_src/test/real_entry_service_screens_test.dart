@@ -4,10 +4,12 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kme_pos_mobile/accounting/accounting_screen.dart';
 import 'package:kme_pos_mobile/accounting/gl_repository.dart';
 import 'package:kme_pos_mobile/amc/amc_screen.dart';
+import 'package:kme_pos_mobile/billing/billing_screen.dart';
 import 'package:kme_pos_mobile/billing/sale_repository.dart';
 import 'package:kme_pos_mobile/db/database_helper.dart';
 import 'package:kme_pos_mobile/inventory/inventory_screen.dart';
@@ -16,6 +18,10 @@ import 'package:kme_pos_mobile/purchase/grn_repository.dart';
 import 'package:kme_pos_mobile/repair/repair_screen.dart';
 import 'package:sqflite/sqflite.dart' show Database;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+const _scannerMethod = MethodChannel('dev.steenbakker.mobile_scanner/scanner/method');
+const _scannerEvents = EventChannel('dev.steenbakker.mobile_scanner/scanner/event');
+const _scannerOrientationEvents = EventChannel('dev.steenbakker.mobile_scanner/scanner/deviceOrientation');
 
 Future<void> settle(WidgetTester t, {int rounds = 10}) async {
   for (var i = 0; i < rounds; i++) {
@@ -98,6 +104,34 @@ void main() {
     await DatabaseHelper.instance.database;
   });
   tearDownAll(() async => (await db()).close());
+
+  setUp(() {
+    // The manual-code path is real; only mobile_scanner's Android platform
+    // contract is faked because flutter test has no camera implementation.
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(_scannerMethod, (call) async {
+      if (call.method == 'state') return 1;
+      if (call.method == 'start') {
+        return <String, Object?>{
+          'textureId': 1,
+          'cameraDirection': 1,
+          'size': <String, double>{'width': 100, 'height': 100},
+          'numberOfCameras': 1,
+          'currentTorchState': 0,
+          'handlesCropAndRotation': true,
+          'naturalDeviceOrientation': 'PORTRAIT_UP',
+          'sensorOrientation': 90,
+        };
+      }
+      return null;
+    });
+    for (final channel in [_scannerEvents, _scannerOrientationEvents]) {
+      messenger.setMockMethodCallHandler(
+        MethodChannel(channel.name, channel.codec),
+        (call) async => null,
+      );
+    }
+  });
 
   testWidgets('Inventory edit preserves metadata and sales history', (t) async {
     final product = (await t.runAsync(() => seedProduct('RE-INV-EDIT', 'Real Inventory Edit Item')))!;
@@ -387,6 +421,47 @@ void main() {
       expect(lines.fold<double>(0, (sum, row) => sum + (row['credit'] as num).toDouble()), 125);
       expect(await GlRepository().balance('1310'), book + 125);
     });
+    expect(t.takeException(), isNull);
+    await disposeScreen(t);
+  });
+
+  testWidgets('Billing manual scanner entry adds a product and saves a bill', (t) async {
+    final product = (await t.runAsync(() => seedProduct('RE-SCAN-ITEM', 'Real Scanner Item')))!;
+    await pumpScreen(t, const BillingScreen());
+    final scan = find.byTooltip('Scan');
+    expect(scan, findsOneWidget);
+    await t.tap(scan);
+    await settle(t, rounds: 6);
+    expect(find.text('Scan to bill'), findsOneWidget);
+    await t.enterText(field('Manual code / serial'), product.code);
+    final ok = find.widgetWithText(FilledButton, 'OK');
+    expect(ok, findsOneWidget);
+    await t.tap(ok);
+    await settle(t, rounds: 8);
+    expect(find.textContaining('Real Scanner Item'), findsWidgets);
+    final done = find.text('Done');
+    expect(done, findsOneWidget);
+    await t.tap(done);
+    await settle(t, rounds: 8);
+    expect(find.text('Real Scanner Item'), findsWidgets);
+
+    await t.enterText(field('Customer name'), 'Real Scanner Customer');
+    await t.enterText(field('Phone'), '01544444444');
+    final checkout = find.text('Checkout / Save Bill');
+    await t.ensureVisible(checkout);
+    await t.tap(checkout);
+    await settle(t, rounds: 18);
+    expect(find.text('Bill saved'), findsOneWidget);
+    await t.runAsync(() async {
+      final d = await db();
+      final rows = await d.query('sales', where: 'customer_name=?', whereArgs: ['Real Scanner Customer']);
+      expect(rows, hasLength(1));
+      expect(rows.first['sale_mode'], 'STOCK_SELL');
+      final details = await d.query('sales_details', where: 'bill_no=?', whereArgs: [rows.first['bill_no']]);
+      expect(details, hasLength(1));
+      expect(details.first['product_id'], product.code);
+    });
+    await tapDialogButton(t, 'OK');
     expect(t.takeException(), isNull);
     await disposeScreen(t);
   });
