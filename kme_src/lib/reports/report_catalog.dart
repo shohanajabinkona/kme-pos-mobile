@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/widgets.dart';
 import 'package:sqflite/sqflite.dart';
 
@@ -7,7 +9,7 @@ import '../warranty/warranty_screen.dart';
 import 'reports_screen.dart';
 
 // ---------------------------------------------------------------------------
-// Reports Center catalog -- the 47 entries of the desktop "Reports Center".
+// Reports Center catalog -- all 50 entries, including the three screen-backed screens.
 // Every report here is a read-only SQL query over the real schema. Each
 // SQL text is written as a raw ''' string passed to _q() so a script can
 // extract and check every one against assets/schema.sql.
@@ -97,6 +99,688 @@ Cell _n(String key) => (r) => qty(r[key]);
 Cell _dt(String key) => (r) => d10(r[key]);
 
 double _sum(List<Rec> rows, String key) => rows.fold(0.0, (a, r) => a + _d(r[key]));
+
+double _round2(double value) => double.parse(value.toStringAsFixed(2));
+
+/// Build the same inclusive, date-only range used by the desktop reports.
+/// Empty bounds mean All Time; non-empty bounds include the whole To day.
+String _reportDateWhere(String column, String from, String to, List<Object?> args) {
+  final conditions = <String>[];
+  if (from.isNotEmpty) {
+    conditions.add('substr($column,1,10) >= ?');
+    args.add(from);
+  }
+  if (to.isNotEmpty) {
+    conditions.add('substr($column,1,10) <= ?');
+    args.add(to);
+  }
+  return conditions.isEmpty ? '1=1' : conditions.join(' AND ');
+}
+
+Future<double> _reportOne(Database db, String sql, List<Object?> args) async {
+  final rows = await db.rawQuery(sql, args);
+  return rows.isEmpty ? 0 : _d(rows.first.values.first);
+}
+
+String _reportPeriod(String from, String to) =>
+    (from.isEmpty && to.isEmpty) ? 'All Time' : '${from.isEmpty ? 'Start' : from} to ${to.isEmpty ? 'Today' : to}';
+
+List<dynamic> _reportJsonList(Object? raw) {
+  try {
+    final value = jsonDecode('${raw ?? ''}');
+    return value is List ? value : const <dynamic>[];
+  } catch (_) {
+    return const <dynamic>[];
+  }
+}
+
+/// Daily Income is a cash/income statement, not a day-wise COGS report.
+/// These are the visible rows and totals from desktop kme_compute_daily_income.
+Future<ReportData> _runDailyIncome(Database db, String from, String to) async {
+  final salesArgs = <Object?>[];
+  final salesWhere = _reportDateWhere('s.date', from, to, salesArgs);
+  final salesAgg = await db.rawQuery('''
+    SELECT COUNT(*) AS cnt, COALESCE(SUM(s.total),0) AS total,
+           COALESCE(SUM(s.discount),0) AS discount,
+           COALESCE(SUM(s.paid_amount),0) AS paid,
+           COALESCE(SUM(s.due_amount),0) AS due
+    FROM sales s
+    WHERE COALESCE(s.sale_mode,'STOCK_SELL')='STOCK_SELL'
+      AND COALESCE(s.status,'Completed')!='Cancelled' AND $salesWhere
+  ''', salesArgs);
+  final aggregate = salesAgg.isEmpty ? <String, Object?>{} : salesAgg.first;
+  final invoiceCount = _d(aggregate['cnt']).toInt();
+  final totalSales = _d(aggregate['total']);
+  final totalDiscount = _d(aggregate['discount']);
+  final totalPaid = _d(aggregate['paid']);
+  final totalDue = _d(aggregate['due']);
+
+  final paymentRows = await db.rawQuery('''
+    SELECT s.payment_method, COALESCE(SUM(s.paid_amount),0) AS amount
+    FROM sales s
+    WHERE COALESCE(s.sale_mode,'STOCK_SELL')='STOCK_SELL'
+      AND COALESCE(s.status,'Completed')!='Cancelled' AND $salesWhere
+    GROUP BY s.payment_method
+  ''', salesArgs);
+  var cashSales = 0.0, mobileSales = 0.0, cardSales = 0.0;
+  void addChannel(String channel, double amount) {
+    switch (channel) {
+      case 'cash': cashSales += amount;
+      case 'mobile': mobileSales += amount;
+      case 'card': cardSales += amount;
+      default: break; // Other tenders remain in Immediate Sales Payments Received.
+    }
+  }
+  for (final row in paymentRows) {
+    final method = t(row['payment_method']).isEmpty ? 'Cash' : t(row['payment_method']);
+    final paid = _d(row['amount']);
+    final low = method.toLowerCase();
+    if (method.contains('+') || method.contains('(')) {
+      var matched = 0.0;
+      for (final rawPart in method.split('+')) {
+        final part = rawPart.trim();
+        final match = RegExp(r'\(([\d,]+(?:\.\d+)?)\)').firstMatch(part);
+        final value = match == null
+            ? 0.0
+            : (double.tryParse(match.group(1)!.replaceAll(',', '')) ?? 0.0);
+        final partLow = part.toLowerCase();
+        if (partLow.contains('cash')) {
+          addChannel('cash', value);
+        } else if (partLow.contains('bkash') || partLow.contains('nagad') || partLow.contains('rocket')) {
+          addChannel('mobile', value);
+        } else if (partLow.contains('card') || partLow.contains('pos') || partLow.contains('bank')) {
+          addChannel('card', value);
+        } else if (partLow.contains('storecredit')) {
+          addChannel('other', value);
+        }
+        matched += value;
+      }
+      if (matched <= 0.001 && paid > 0) addChannel('cash', paid);
+    } else if (low.contains('cash')) {
+      addChannel('cash', paid);
+    } else if (low.contains('bkash') || low.contains('nagad') || low.contains('rocket')) {
+      addChannel('mobile', paid);
+    } else if (low.contains('card') || low.contains('pos') || low.contains('bank')) {
+      addChannel('card', paid);
+    } else {
+      addChannel('other', paid);
+    }
+  }
+
+  final dueArgs = <Object?>[];
+  final dueWhere = _reportDateWhere('date', from, to, dueArgs);
+  final dueRows = await db.rawQuery('''
+    SELECT COALESCE(SUM(amount_paid),0) AS collected,
+           COALESCE(SUM(COALESCE(due_discount,0)),0) AS discount
+    FROM customer_due_collections WHERE $dueWhere
+  ''', dueArgs);
+  final dueCollected = dueRows.isEmpty ? 0.0 : _d(dueRows.first['collected']);
+  final dueDiscount = dueRows.isEmpty ? 0.0 : _d(dueRows.first['discount']);
+
+  final returnArgs = <Object?>[];
+  final returnWhere = _reportDateWhere('date', from, to, returnArgs);
+  final returnRefund = await _reportOne(db, '''
+    SELECT COALESCE(SUM(refund_amount),0) FROM sales_returns WHERE $returnWhere
+  ''', returnArgs);
+
+  final serviceArgs = <Object?>[];
+  final serviceWhere = _reportDateWhere("COALESCE(NULLIF(delivery_date,''), date)", from, to, serviceArgs);
+  double servicePaid;
+  try {
+    servicePaid = await _reportOne(db, '''
+      SELECT COALESCE(SUM(paid_amount),0) FROM service_tickets
+      WHERE status='Delivered' AND $serviceWhere
+    ''', serviceArgs);
+  } catch (_) {
+    // Older imported databases may not have the service delivery columns.
+    servicePaid = 0;
+  }
+
+  final expenseArgs = <Object?>[];
+  final expenseWhere = _reportDateWhere('date', from, to, expenseArgs);
+  final expenseRows = await db.rawQuery('''
+    SELECT category, COALESCE(SUM(amount),0) AS amount
+    FROM expenses WHERE COALESCE(voided,0)=0 AND $expenseWhere
+    GROUP BY category ORDER BY SUM(amount) DESC
+  ''', expenseArgs);
+  var totalExpense = 0.0;
+  for (final row in expenseRows) totalExpense += _d(row['amount']);
+
+  final netCashInflow = totalPaid + dueCollected + servicePaid;
+  final netBalance = netCashInflow - totalExpense - returnRefund;
+  final period = _reportPeriod(from, to);
+  final rows = <List<String>>[
+    ['Sales Invoices Count', '$invoiceCount active invoice(s)', '$invoiceCount'],
+    ['Gross Sales (Before Discount)', 'Product billing before discount', fmt(totalSales + totalDiscount)],
+    ['Less: Invoice Discounts Given', 'Sales discount', fmt(totalDiscount)],
+    ['Net Sales Realized', 'After invoice discount', fmt(totalSales)],
+    ['Immediate Sales Payments Received', 'Collected on invoices', fmt(totalPaid)],
+    ['New Customer Due Arising', 'Credit balance from invoices', fmt(totalDue)],
+    ['Direct Cash Sales Received', 'Cash Counter', fmt(cashSales)],
+    ['Mobile Banking Sales', 'bKash / Nagad / Rocket', fmt(mobileSales)],
+    ['Card & Bank Transfer Sales', 'Card / POS / Bank', fmt(cardSales)],
+    ['Previous Due Recoveries Collected', 'Due discount given: ${fmt(dueDiscount)}', fmt(dueCollected)],
+    ['Service & Repair Payments Received', 'Delivered service tickets', fmt(servicePaid)],
+    ['Less: Cash Refunds on Returns', 'Sales returns cash payout', fmt(returnRefund)],
+  ];
+  for (final row in expenseRows) {
+    rows.add(['Expense: ${t(row['category'])}', 'Operating Expense', fmt(row['amount'])]);
+  }
+  return ReportData(rows,
+      'Period: $period  |  Inflow: ${fmt(netCashInflow)}  |  Expense+Refund: ${fmt(totalExpense + returnRefund)}  |  Net Surplus: ${fmt(netBalance)} BDT');
+}
+
+
+class _ItemProfitBucket {
+  final String code;
+  final String name;
+  double qty = 0;
+  double sales = 0;
+  double cost = 0;
+  _ItemProfitBucket(this.code, this.name);
+}
+
+String _itemKey(String code, String name) => '$code\u001f$name';
+
+/// Item wise Profit: desktop kme_items_in_range, including detail-less
+/// legacy invoices and the return-side quantity/sales/FIFO-cost reversal.
+Future<ReportData> _runItemProfit(Database db, String from, String to) async {
+  final productRows = await db.rawQuery('SELECT code, purchase_price FROM products');
+  final productCosts = <String, double>{
+    for (final row in productRows) t(row['code']): _d(row['purchase_price']),
+  };
+  final buckets = <String, _ItemProfitBucket>{};
+  _ItemProfitBucket bucketFor(String code, String name) => buckets.putIfAbsent(
+      _itemKey(code, name), () => _ItemProfitBucket(code, name));
+
+  final salesArgs = <Object?>[];
+  final salesWhere = _reportDateWhere('s.date', from, to, salesArgs);
+  final detailRows = await db.rawQuery('''
+    SELECT sd.product_id AS code, sd.name AS name,
+           COALESCE(SUM(sd.qty),0) AS qty,
+           COALESCE(SUM(sd.line_total * (1 - CASE WHEN s.total>0 THEN COALESCE(s.vat_amount,0)/s.total ELSE 0 END)),0) AS sales,
+           COALESCE(SUM(sd.qty*sd.cost_price),0) AS cost
+    FROM sales_details sd JOIN sales s ON s.id=sd.sale_id
+    WHERE COALESCE(s.sale_mode,'STOCK_SELL')='STOCK_SELL'
+      AND COALESCE(s.status,'Completed')!='Cancelled' AND $salesWhere
+    GROUP BY sd.product_id, sd.name
+  ''', salesArgs);
+  for (final row in detailRows) {
+    final bucket = bucketFor(t(row['code']), t(row['name']));
+    bucket.qty += _d(row['qty']);
+    bucket.sales += _d(row['sales']);
+    bucket.cost += _d(row['cost']);
+  }
+
+  // Detail-less invoices predate sales_details. Their JSON is the only
+  // item-level source, so retain the desktop discount-ratio and product-cost
+  // fallback instead of silently dropping these sales.
+  final legacyRows = await db.rawQuery('''
+    SELECT s.id, s.items_data, s.subtotal, s.discount
+    FROM sales s
+    WHERE COALESCE(s.sale_mode,'STOCK_SELL')='STOCK_SELL'
+      AND COALESCE(s.status,'Completed')!='Cancelled' AND $salesWhere
+      AND NOT EXISTS (SELECT 1 FROM sales_details sd WHERE sd.sale_id=s.id)
+  ''', salesArgs);
+  for (final row in legacyRows) {
+    final subtotal = _d(row['subtotal']);
+    final discount = _d(row['discount']);
+    final rawRatio = subtotal > 0 ? (subtotal - discount) / subtotal : 1.0;
+    final ratio = rawRatio < 0 ? 0.0 : rawRatio;
+    for (final dynamic item in _reportJsonList(row['items_data'])) {
+      if (item is! Map) continue;
+      final code = t(item['code']);
+      final name = t(item['name']);
+      final itemQty = _d(item['qty']);
+      final price = _d(item['price']);
+      final enteredCost = _d(item['purchase_price']);
+      final unitCost = enteredCost == 0 ? (productCosts[code] ?? 0) : enteredCost;
+      final bucket = bucketFor(code, name);
+      bucket.qty += itemQty;
+      bucket.sales += itemQty * price * ratio;
+      bucket.cost += itemQty * unitCost;
+    }
+  }
+
+  final returnArgs = <Object?>[];
+  final returnWhere = _reportDateWhere('sr.date', from, to, returnArgs);
+  final returnRows = await db.rawQuery('''
+    SELECT sri.product_id AS pid, sri.name AS name, sri.qty AS qty,
+           sri.line_total AS line_total, sr.original_bill_no AS bill
+    FROM sales_return_items sri
+    JOIN sales_returns sr ON sr.id=sri.return_id
+    WHERE $returnWhere
+      AND NOT EXISTS (SELECT 1 FROM sales sx WHERE sx.bill_no=sr.original_bill_no AND sx.status='Cancelled')
+  ''', returnArgs);
+  final bills = returnRows
+      .map((row) => t(row['bill']))
+      .where((bill) => bill.isNotEmpty)
+      .toSet()
+      .toList();
+  final originalCosts = <String, double>{};
+  final originalVatRatios = <String, double>{};
+  if (bills.isNotEmpty) {
+    final placeholders = List.filled(bills.length, '?').join(',');
+    final costRows = await db.rawQuery('''
+      SELECT bill_no, product_id,
+             COALESCE(SUM(qty*cost_price)/NULLIF(SUM(qty),0),0) AS unit_cost
+      FROM sales_details WHERE bill_no IN ($placeholders)
+      GROUP BY bill_no, product_id
+    ''', bills);
+    for (final row in costRows) {
+      originalCosts[_itemKey(t(row['bill_no']), t(row['product_id']))] = _d(row['unit_cost']);
+    }
+    final vatRows = await db.rawQuery('''
+      SELECT bill_no, CASE WHEN total>0 THEN COALESCE(vat_amount,0)/total ELSE 0 END AS vat_ratio
+      FROM sales WHERE bill_no IN ($placeholders)
+    ''', bills);
+    for (final row in vatRows) originalVatRatios[t(row['bill_no'])] = _d(row['vat_ratio']);
+  }
+  for (final row in returnRows) {
+    final pid = t(row['pid']);
+    final bill = t(row['bill']);
+    final returnQty = _d(row['qty']);
+    var unitCost = originalCosts[_itemKey(bill, pid)] ?? 0.0;
+    if (unitCost <= 0) unitCost = productCosts[pid] ?? 0.0;
+    String? matchingKey;
+    for (final entry in buckets.entries) {
+      if (entry.value.code == pid) {
+        matchingKey = entry.key;
+        break;
+      }
+    }
+    final key = matchingKey ?? _itemKey(pid, t(row['name']));
+    final bucket = buckets.putIfAbsent(key, () => _ItemProfitBucket(pid, t(row['name'])));
+    bucket.qty -= returnQty;
+    bucket.sales -= _d(row['line_total']) * (1 - (originalVatRatios[bill] ?? 0));
+    bucket.cost -= returnQty * unitCost;
+  }
+
+  final result = buckets.values
+      .where((bucket) => bucket.qty.abs() > 1e-6 || bucket.sales.abs() > 1e-6)
+      .toList();
+  result.sort((a, b) => b.sales.compareTo(a.sales));
+  var totalSales = 0.0, totalCost = 0.0;
+  final rows = <List<String>>[];
+  for (final bucket in result) {
+    final profit = bucket.sales - bucket.cost;
+    final margin = bucket.sales == 0 ? 0.0 : profit / bucket.sales * 100;
+    totalSales += bucket.sales;
+    totalCost += bucket.cost;
+    rows.add([
+      bucket.code,
+      bucket.name,
+      qty(bucket.qty),
+      fmt(bucket.sales),
+      fmt(bucket.cost),
+      fmt(profit),
+      '${margin.toStringAsFixed(1)}%',
+    ]);
+  }
+  return ReportData(rows,
+      'Period: ${_reportPeriod(from, to)}   |   Net Sales: ${fmt(totalSales)}   |   FIFO Cost: ${fmt(totalCost)}   |   Profit: ${fmt(totalSales - totalCost)} BDT');
+}
+
+
+Future<Map<String, double>> _dsReconTotals(Database db, String from, String to) async {
+  final reconArgs = <Object?>[];
+  final reconWhere = _reportDateWhere('r.posted_at', from, to, reconArgs);
+  final reconRows = await db.rawQuery('''
+    SELECT COALESCE(SUM(r.final_sales),0) AS sales,
+           COALESCE(SUM(r.adj_expense),0) AS expense,
+           COALESCE(SUM(r.adj_discount),0) AS discount
+    FROM direct_sell_reconciliations r
+    WHERE COALESCE(r.status,'POSTED')='POSTED' AND $reconWhere
+  ''', reconArgs);
+  final sales = reconRows.isEmpty ? 0.0 : _d(reconRows.first['sales']);
+  final expense = reconRows.isEmpty ? 0.0 : _d(reconRows.first['expense']);
+  final discount = reconRows.isEmpty ? 0.0 : _d(reconRows.first['discount']);
+
+  final effectArgs = <Object?>[];
+  final effectWhere = _reportDateWhere('date', from, to, effectArgs);
+  final effectRows = await db.rawQuery('''
+    SELECT COALESCE(SUM(stock_value),0) AS stock,
+           COALESCE(SUM(credit_applied+credit_excess),0) AS credit,
+           COALESCE(SUM(vat),0) AS vat
+    FROM kme_ds_return_effects WHERE $effectWhere
+  ''', effectArgs);
+  final stock = effectRows.isEmpty ? 0.0 : _d(effectRows.first['stock']);
+  final credit = effectRows.isEmpty ? 0.0 : _d(effectRows.first['credit']);
+  final vat = effectRows.isEmpty ? 0.0 : _d(effectRows.first['vat']);
+  final costBack = _round2(stock + credit - vat);
+
+  final grnArgs = <Object?>[];
+  final grnWhere = _reportDateWhere('r.posted_at', from, to, grnArgs);
+  final grnCost = await _reportOne(db, '''
+    SELECT COALESCE(SUM(h.total - COALESCE((
+      SELECT amount FROM kme_doc_vat v WHERE v.kind='GRN' AND v.doc_id=h.id
+    ),0)),0)
+    FROM grn_header h
+    JOIN direct_sell_reconciliations r ON r.id=h.ds_recon_id
+    WHERE h.source='DS_RECON' AND COALESCE(r.status,'POSTED')='POSTED' AND $grnWhere
+  ''', grnArgs);
+  final cost = _round2(-costBack + grnCost);
+  return {
+    'sales': _round2(sales),
+    'cost': cost,
+    'expense': _round2(expense),
+    'discount': _round2(discount),
+    'profit': _round2(sales - cost - expense - discount),
+  };
+}
+
+Future<double> _dsReconVat(Database db, String period, double finalSales) async {
+  final saleRows = await db.rawQuery('''
+    SELECT COALESCE(SUM(total),0) AS total, COALESCE(SUM(vat_amount),0) AS vat
+    FROM sales WHERE sale_mode='DIRECT_SELL' AND ds_recon_period=?
+  ''', [period]);
+  final returnRows = await db.rawQuery('''
+    SELECT COALESCE(SUM(d.refund_amount+d.due_adjust),0) AS returned,
+           COALESCE(SUM((d.refund_amount+d.due_adjust) * CASE WHEN x.total>0
+             THEN COALESCE(x.vat_amount,0)/x.total ELSE 0 END),0) AS vat
+    FROM direct_sell_returns d LEFT JOIN sales x ON x.bill_no=d.original_bill_no
+    WHERE d.ds_recon_period=?
+  ''', [period]);
+  final saleTotal = saleRows.isEmpty ? 0.0 : _d(saleRows.first['total']);
+  final saleVat = saleRows.isEmpty ? 0.0 : _d(saleRows.first['vat']);
+  final returned = returnRows.isEmpty ? 0.0 : _d(returnRows.first['returned']);
+  final returnedVat = returnRows.isEmpty ? 0.0 : _d(returnRows.first['vat']);
+  final gross = saleTotal - returned;
+  final vat = saleVat - returnedVat;
+  if (gross.abs() < 0.005) return _round2(vat);
+  return _round2(finalSales * vat / gross);
+}
+
+Future<double> _outputVat(Database db, String from, String to) async {
+  final settingRows = await db.rawQuery("SELECT value FROM meta WHERE key='vat_books_from'");
+  final start = settingRows.isEmpty ? '' : t(settingRows.first['value']);
+  var lower = from;
+  if (start.isNotEmpty && (lower.isEmpty || start.compareTo(lower) > 0)) lower = start;
+
+  final billArgs = <Object?>[];
+  final billWhere = _reportDateWhere('date', lower, to, billArgs);
+  final bills = await _reportOne(db, '''
+    SELECT COALESCE(SUM(vat_amount),0) FROM sales
+    WHERE COALESCE(sale_mode,'STOCK_SELL')='STOCK_SELL'
+      AND COALESCE(status,'Completed')!='Cancelled' AND $billWhere
+  ''', billArgs);
+
+  final returnArgs = <Object?>[];
+  final returnWhere = _reportDateWhere('r.date', lower, to, returnArgs);
+  final returns = await _reportOne(db, '''
+    SELECT COALESCE(SUM(ROUND(r.subtotal * CASE WHEN x.total>0
+      THEN COALESCE(x.vat_amount,0)/x.total ELSE 0 END,2)),0)
+    FROM sales_returns r JOIN sales x ON x.bill_no=r.original_bill_no
+    WHERE COALESCE(x.status,'Completed')!='Cancelled' AND $returnWhere
+  ''', returnArgs);
+
+  final reconArgs = <Object?>[];
+  final reconWhere = _reportDateWhere('posted_at', lower, to, reconArgs);
+  final reconRows = await db.rawQuery('''
+    SELECT period_key, final_sales FROM direct_sell_reconciliations
+    WHERE COALESCE(status,'POSTED')='POSTED' AND $reconWhere
+  ''', reconArgs);
+  var directSellVat = 0.0;
+  for (final row in reconRows) {
+    directSellVat += await _dsReconVat(db, t(row['period_key']), _d(row['final_sales']));
+  }
+  return _round2(bills - returns + directSellVat);
+}
+
+Future<Map<String, double>> _taxAdjustments(Database db, String from, String to) async {
+  final args = <Object?>[];
+  final where = _reportDateWhere('j.jdate', from, to, args);
+  final rows = await db.rawQuery('''
+    SELECT l.account_code, SUM(l.debit-l.credit) AS amount
+    FROM kme_gl_line l JOIN kme_gl_journal j ON j.id=l.journal_id
+    LEFT JOIN kme_gl_journal o ON o.id=j.reversal_of
+    WHERE COALESCE(o.src_type,j.src_type)='TAX_PERIOD'
+      AND COALESCE(o.description,j.description) NOT LIKE 'VAT settlement%' AND $where
+    GROUP BY l.account_code
+  ''', args);
+  final result = <String, double>{};
+  for (final row in rows) {
+    final amount = _round2(_d(row['amount']));
+    if (amount.abs() > 0.004) result[t(row['account_code'])] = amount;
+  }
+  return result;
+}
+
+
+/// Profit & Loss: desktop _kme_compute_profit_and_loss_uncached followed by
+/// its Direct Sell, AMC, and tax wrappers. All amounts are read from the
+/// existing mobile tables; this runner does not post or alter any document.
+Future<ReportData> _runPnl(Database db, String from, String to) async {
+  final productRows = await db.rawQuery('SELECT code, purchase_price FROM products');
+  final productCosts = <String, double>{
+    for (final row in productRows) t(row['code']): _d(row['purchase_price']),
+  };
+
+  final salesArgs = <Object?>[];
+  final salesWhere = _reportDateWhere('s.date', from, to, salesArgs);
+  final salesAgg = await db.rawQuery('''
+    SELECT COUNT(*) AS cnt, COALESCE(SUM(s.total),0) AS total,
+           COALESCE(SUM(s.discount),0) AS discount
+    FROM sales s
+    WHERE COALESCE(s.sale_mode,'STOCK_SELL')='STOCK_SELL'
+      AND COALESCE(s.status,'Completed')!='Cancelled' AND $salesWhere
+  ''', salesArgs);
+  final invoiceCount = salesAgg.isEmpty ? 0 : _d(salesAgg.first['cnt']).toInt();
+  final salesNetInvoice = salesAgg.isEmpty ? 0.0 : _d(salesAgg.first['total']);
+  final salesDiscount = salesAgg.isEmpty ? 0.0 : _d(salesAgg.first['discount']);
+
+  final returnArgs = <Object?>[];
+  final returnWhere = _reportDateWhere('sr.date', from, to, returnArgs);
+  final returnSubtotal = await _reportOne(db, '''
+    SELECT COALESCE(SUM(sr.subtotal),0) FROM sales_returns sr
+    WHERE $returnWhere
+      AND NOT EXISTS (SELECT 1 FROM sales sx WHERE sx.bill_no=sr.original_bill_no AND sx.status='Cancelled')
+  ''', returnArgs);
+  final netProductSales = salesNetInvoice - returnSubtotal;
+
+  final detailCogs = await _reportOne(db, '''
+    SELECT COALESCE(SUM(sd.qty*sd.cost_price),0)
+    FROM sales_details sd JOIN sales s ON s.id=sd.sale_id
+    WHERE COALESCE(s.sale_mode,'STOCK_SELL')='STOCK_SELL'
+      AND COALESCE(s.status,'Completed')!='Cancelled' AND $salesWhere
+  ''', salesArgs);
+  var legacyCogs = 0.0;
+  final legacyRows = await db.rawQuery('''
+    SELECT s.items_data FROM sales s
+    WHERE COALESCE(s.sale_mode,'STOCK_SELL')='STOCK_SELL'
+      AND COALESCE(s.status,'Completed')!='Cancelled' AND $salesWhere
+      AND NOT EXISTS (SELECT 1 FROM sales_details sd WHERE sd.sale_id=s.id)
+  ''', salesArgs);
+  for (final row in legacyRows) {
+    for (final dynamic item in _reportJsonList(row['items_data'])) {
+      if (item is! Map) continue;
+      final itemQty = _d(item['qty']);
+      final enteredCost = _d(item['purchase_price']);
+      final unitCost = enteredCost == 0 ? (productCosts[t(item['code'])] ?? 0) : enteredCost;
+      legacyCogs += itemQty * unitCost;
+    }
+  }
+  final soldCogs = detailCogs + legacyCogs;
+
+  final returnedItems = await db.rawQuery('''
+    SELECT sri.product_id AS pid, sri.qty AS qty, sr.original_bill_no AS bill,
+           sri.cost_total AS exact_cost
+    FROM sales_return_items sri JOIN sales_returns sr ON sr.id=sri.return_id
+    WHERE $returnWhere
+      AND NOT EXISTS (SELECT 1 FROM sales sx WHERE sx.bill_no=sr.original_bill_no AND sx.status='Cancelled')
+  ''', returnArgs);
+  final bills = returnedItems
+      .map((row) => t(row['bill']))
+      .where((bill) => bill.isNotEmpty)
+      .toSet()
+      .toList();
+  final originalCosts = <String, double>{};
+  if (bills.isNotEmpty) {
+    final placeholders = List.filled(bills.length, '?').join(',');
+    final costRows = await db.rawQuery('''
+      SELECT bill_no, product_id,
+             COALESCE(SUM(qty*cost_price)/NULLIF(SUM(qty),0),0) AS unit_cost
+      FROM sales_details WHERE bill_no IN ($placeholders)
+      GROUP BY bill_no, product_id
+    ''', bills);
+    for (final row in costRows) {
+      originalCosts[_itemKey(t(row['bill_no']), t(row['product_id']))] = _d(row['unit_cost']);
+    }
+  }
+  var returnedCogs = 0.0;
+  for (final row in returnedItems) {
+    final pid = t(row['pid']);
+    final bill = t(row['bill']);
+    final returnQty = _d(row['qty']);
+    var unitCost = originalCosts[_itemKey(bill, pid)] ?? 0.0;
+    if (unitCost <= 0) unitCost = productCosts[pid] ?? 0.0;
+    returnedCogs += row['exact_cost'] == null ? returnQty * unitCost : _d(row['exact_cost']);
+  }
+  final actualCogs = soldCogs - returnedCogs < 0 ? 0.0 : soldCogs - returnedCogs;
+
+  var serviceRevenue = 0.0, servicePartsCost = 0.0;
+  try {
+    final serviceArgs = <Object?>[];
+    final serviceWhere = _reportDateWhere("COALESCE(NULLIF(delivery_date,''), date)", from, to, serviceArgs);
+    serviceRevenue = await _reportOne(db, '''
+      SELECT COALESCE(SUM(final_amount),0) FROM service_tickets
+      WHERE status='Delivered' AND $serviceWhere
+    ''', serviceArgs);
+
+    final partArgs = <Object?>[];
+    final partWhere = _reportDateWhere(
+        "COALESCE(NULLIF(st.delivery_date,''), st.date)", from, to, partArgs);
+    final partColumns = await db.rawQuery('PRAGMA table_info(service_parts)');
+    final hasCostTotal = partColumns.any((column) => t(column['name']) == 'cost_total');
+    final costExpression = hasCostTotal
+        ? 'CASE WHEN COALESCE(sp.cost_total,0)>0 THEN sp.cost_total ELSE sp.qty*COALESCE(p.purchase_price,0) END'
+        : 'sp.qty*COALESCE(p.purchase_price,0)';
+    servicePartsCost = await _reportOne(db, '''
+      SELECT COALESCE(SUM($costExpression),0)
+      FROM service_parts sp JOIN service_tickets st ON st.id=sp.ticket_id
+      LEFT JOIN products p ON p.code=sp.code
+      WHERE st.status='Delivered' AND $partWhere
+    ''', partArgs);
+  } catch (_) {
+    // Match desktop's best-effort behavior for old/incomplete service schemas.
+    serviceRevenue = 0;
+    servicePartsCost = 0;
+  }
+  final grossProfit = (netProductSales + serviceRevenue) - (actualCogs + servicePartsCost);
+
+  final expenseArgs = <Object?>[];
+  final expenseWhere = _reportDateWhere('date', from, to, expenseArgs);
+  final expenseRows = await db.rawQuery('''
+    SELECT category, COALESCE(SUM(amount),0) AS amount
+    FROM expenses WHERE COALESCE(voided,0)=0 AND $expenseWhere
+    GROUP BY category ORDER BY SUM(amount) DESC
+  ''', expenseArgs);
+  var totalExpense = 0.0;
+  for (final row in expenseRows) totalExpense += _d(row['amount']);
+  final dueDiscount = await _reportOne(db, '''
+    SELECT COALESCE(SUM(COALESCE(due_discount,0)),0)
+    FROM customer_due_collections WHERE $expenseWhere
+  ''', expenseArgs);
+  var netProfit = grossProfit - (totalExpense + dueDiscount);
+
+  final rows = <List<String>>[
+    ['1. Gross Product Sales (Before Discount)', '$invoiceCount non-cancelled invoice(s)', fmt(salesNetInvoice + salesDiscount)],
+    ['Less: Invoice Sales Discounts', 'Allowed on invoices', fmt(-salesDiscount)],
+    ['Net Invoice Sales', 'After invoice discounts', fmt(salesNetInvoice)],
+    ['Less: Sales Returns', 'Returned product subtotal', fmt(-returnSubtotal)],
+    ['NET PRODUCT SALES', 'Sales minus Returns', fmt(netProductSales)],
+    ['Service & Repair Revenue', 'Delivered service tickets', fmt(serviceRevenue)],
+    ['TOTAL OPERATING REVENUE', 'Net Product Sales + Service Revenue', fmt(netProductSales + serviceRevenue)],
+    ['2. FIFO Cost of Goods Sold (Sold)', 'From sales_details (batch FIFO cost)', fmt(soldCogs)],
+    ['Less: Returned Goods COGS', 'FIFO cost of returned items', fmt(-returnedCogs)],
+    ['ACTUAL FIFO COGS', 'Net Cost of Goods Sold', fmt(actualCogs)],
+    ['Service Spare Parts Cost', 'Parts used on delivered tickets', fmt(servicePartsCost)],
+    ['GROSS PROFIT / MARGIN', 'Total Revenue - (Actual COGS + Parts)', fmt(grossProfit)],
+    ['3. Due Discounts Given', 'Discounts on customer due collection', fmt(dueDiscount)],
+  ];
+  for (final row in expenseRows) {
+    rows.add(['Expense: ${t(row['category'])}', 'Operating Expense (OPEX)', fmt(row['amount'])]);
+  }
+  rows.addAll([
+    ['TOTAL OPEX + DUE DISCOUNTS', 'All operating deductions', fmt(totalExpense + dueDiscount)],
+    ['NET PROFIT / LOSS', 'Gross Profit - (OPEX + Due Discounts)', fmt(netProfit)],
+  ]);
+
+  void insertBeforeNet(List<List<String>> additions) => rows.insertAll(rows.length - 1, additions);
+  void refreshNet() => rows[rows.length - 1] = [rows.last[0], rows.last[1], fmt(netProfit)];
+
+  // kme_pl_add_direct_sell: posted reconciliations only; unreconciled DS bills
+  // remain isolated and do not affect this statement.
+  final ds = await _dsReconTotals(db, from, to);
+  if (ds['sales']!.abs() > 0.004 || ds['cost']!.abs() > 0.004 ||
+      ds['expense']!.abs() > 0.004 || ds['discount']!.abs() > 0.004) {
+    insertBeforeNet([
+      ['4. Direct Sell Sales (reconciled)', 'Posted reconciliations', fmt(ds['sales'])],
+      ['Less: Direct Sell Purchase Cost', 'DS-RECON GRN', fmt(-ds['cost']!)],
+      ['Less: Direct Sell Expense + Discount', 'Reconciliation form', fmt(-(ds['expense']! + ds['discount']!))],
+      ['DIRECT SELL PROFIT', 'Added to net profit', fmt(ds['profit'])],
+    ]);
+    netProfit = _round2(netProfit + ds['profit']!);
+  }
+
+  // kme_pl_add_amc: receipts are income when received; parts on cancelled
+  // jobs are a separate loss, not silently included in delivered-job COGS.
+  final amcArgs = <Object?>[];
+  final amcWhere = _reportDateWhere('date', from, to, amcArgs);
+  final amc = _round2(await _reportOne(db, '''
+    SELECT COALESCE(SUM(amount),0) FROM kme_income
+    WHERE kind='AMC' AND $amcWhere
+  ''', amcArgs));
+  final lostArgs = <Object?>[];
+  final lostWhere = _reportDateWhere('p.date', from, to, lostArgs);
+  double lostParts = 0;
+  try {
+    lostParts = _round2(await _reportOne(db, '''
+      SELECT COALESCE(SUM(p.cost_total),0)
+      FROM service_parts p JOIN service_tickets t ON t.id=p.ticket_id
+      WHERE t.status='Cancelled' AND $lostWhere
+    ''', lostArgs));
+  } catch (_) {
+    lostParts = 0;
+  }
+  if (amc.abs() > 0.004 || lostParts.abs() > 0.004) {
+    insertBeforeNet([
+      ['AMC contract income', 'Received', fmt(amc)],
+      ['Less: parts lost on cancelled jobs', 'Service', fmt(-lostParts)],
+    ]);
+    netProfit = _round2(netProfit + amc - lostParts);
+  }
+
+  // kme_pl_add_tax: use the VAT/tax values already recorded by the documents;
+  // this report does not attempt to capture VAT or post a new journal.
+  final outputVat = await _outputVat(db, from, to);
+  final adjustments = await _taxAdjustments(db, from, to);
+  var otherTax = 0.0;
+  for (final entry in adjustments.entries) {
+    if (entry.key.isNotEmpty && (entry.key[0] == '5' || entry.key[0] == '6' || entry.key[0] == '7')) {
+      otherTax -= entry.value;
+    }
+  }
+  otherTax = _round2(otherTax);
+  final inputVatCredit = _round2(await _reportOne(db, '''
+    SELECT COALESCE(SUM(COALESCE((
+      SELECT amount FROM kme_doc_vat v WHERE v.kind='EXP' AND v.doc_id=expenses.id
+    ),0)),0)
+    FROM expenses WHERE COALESCE(voided,0)=0 AND $expenseWhere
+  ''', expenseArgs));
+  if (outputVat.abs() > 0.004 || otherTax.abs() > 0.004 || inputVatCredit.abs() > 0.004) {
+    insertBeforeNet([
+      ['Less: Output VAT collected', 'Belongs to NBR, not income', fmt(-outputVat)],
+      ['Add: Input VAT on expenses', 'Recoverable, not a cost', fmt(inputVatCredit)],
+      ['Posted tax / FX / cash-count entries', 'Period POST', fmt(otherTax)],
+    ]);
+    netProfit = _round2(netProfit - outputVat + otherTax + inputVatCredit);
+  }
+  refreshNet();
+
+  return ReportData(rows,
+      'Period: ${_reportPeriod(from, to)}  |  Net Sales+Svc: ${fmt(netProductSales + serviceRevenue)}  |  COGS+Parts: ${fmt(actualCogs + servicePartsCost)}  |  Gross Profit: ${fmt(grossProfit)}  |  Net Profit: ${fmt(netProfit)} BDT');
+}
 
 
 ReportRunner _simple(String sql, List<Cell> cells, {int dateParams = 2, String Function(List<Rec>)? summary}) {
@@ -377,27 +1061,10 @@ final List<ReportDef> reportCatalog = [
   ReportDef(
     id: 'item_profit', group: 'Stock & Profit', icon: '📈', title: 'Item wise Profit',
     cols: const [
-      RCol('Code', 80), RCol('Item', 190), RCol('Qty', 60, right: true), RCol('Net Sales', 100, right: true),
+      RCol('Code', 80), RCol('Item', 190), RCol('Qty', 60, right: true), RCol('Net Sales (ex-VAT)', 100, right: true),
       RCol('FIFO Cost', 100, right: true), RCol('Profit', 100, right: true), RCol('Margin', 70, right: true),
     ],
-    run: (db, f, to) async {
-      final rows = await db.rawQuery(_q(r'''
-        SELECT sd.product_id AS code, sd.name AS name, SUM(sd.qty) AS qty,
-               SUM(sd.line_total * (1 - CASE WHEN s.total>0 THEN COALESCE(s.vat_amount,0)/s.total ELSE 0 END)) AS sales,
-               SUM(sd.qty*sd.cost_price) AS cost
-        FROM sales_details sd JOIN sales s ON s.id=sd.sale_id
-        WHERE COALESCE(s.sale_mode,'STOCK_SELL')='STOCK_SELL' AND COALESCE(s.status,'Completed')!='Cancelled'
-          AND substr(s.date,1,10) BETWEEN ? AND ?
-        GROUP BY sd.product_id, sd.name ORDER BY sales DESC'''), [f, to]);
-      final sales = _sum(rows, 'sales'), cost = _sum(rows, 'cost');
-      return ReportData([
-        for (final r in rows)
-          [
-            t(r['code']), t(r['name']), qty(r['qty']), fmt(r['sales']), fmt(r['cost']), fmt(_d(r['sales']) - _d(r['cost'])),
-            _d(r['sales']) == 0 ? '0.0%' : '${((_d(r['sales']) - _d(r['cost'])) / _d(r['sales']) * 100).toStringAsFixed(1)}%',
-          ]
-      ], 'Net sales: ${fmt(sales)}   Cost: ${fmt(cost)}   Profit: ${fmt(sales - cost)}');
-    },
+    run: _runItemProfit,
   ),
   ReportDef(
     id: 'stock_valuation', group: 'Stock & Profit', icon: '📦', title: 'Stock Valuation', hasDate: false,
@@ -479,61 +1146,16 @@ final List<ReportDef> reportCatalog = [
   ReportDef(
     id: 'daily_income', group: 'Day Close & Accounts', icon: '📋', title: 'Daily Income Statement',
     cols: const [
-      RCol('Date', 90), RCol('Sales', 100, right: true), RCol('Cost of Goods', 110, right: true), RCol('Gross Profit', 100, right: true),
-      RCol('Expense', 100, right: true), RCol('Net Profit', 100, right: true),
+      RCol('Particulars / Account Head', 240), RCol('Details / Channel', 160), RCol('Amount (BDT)', 111, right: true),
     ],
-    run: (db, f, to) async {
-      final rows = await db.rawQuery(_q(r'''
-        SELECT d, SUM(s) AS s, SUM(c) AS c, SUM(e) AS e FROM (
-          SELECT substr(date,1,10) AS d, total AS s, 0 AS c, 0 AS e FROM sales
-            WHERE COALESCE(sale_mode,'STOCK_SELL')='STOCK_SELL' AND COALESCE(status,'Completed')!='Cancelled'
-          UNION ALL SELECT substr(s.date,1,10), 0, sd.qty*sd.cost_price, 0 FROM sales_details sd JOIN sales s ON s.id=sd.sale_id
-            WHERE COALESCE(s.sale_mode,'STOCK_SELL')='STOCK_SELL' AND COALESCE(s.status,'Completed')!='Cancelled'
-          UNION ALL SELECT substr(date,1,10), 0, 0, amount FROM expenses WHERE COALESCE(voided,0)=0
-        ) WHERE d BETWEEN ? AND ? GROUP BY d ORDER BY d DESC'''), [f, to]);
-      final out = [
-        for (final r in rows)
-          [
-            t(r['d']), fmt(r['s']), fmt(r['c']), fmt(_d(r['s']) - _d(r['c'])), fmt(r['e']),
-            fmt(_d(r['s']) - _d(r['c']) - _d(r['e'])),
-          ]
-      ];
-      final s = _sum(rows, 's'), c = _sum(rows, 'c'), e = _sum(rows, 'e');
-      return ReportData(out, 'Sales: ${fmt(s)}   COGS: ${fmt(c)}   Expense: ${fmt(e)}   Net: ${fmt(s - c - e)}');
-    },
+    run: _runDailyIncome,
   ),
   ReportDef(
     id: 'pnl', group: 'Day Close & Accounts', icon: '💹', title: 'Profit & Loss (P&L)',
-    cols: const [RCol('Line', 220), RCol('Amount', 130, right: true)],
-    run: (db, f, to) async {
-      Future<double> one(String sql) async {
-        final r = await db.rawQuery(sql, [f, to]);
-        return r.isEmpty ? 0 : _d(r.first.values.first);
-      }
-
-      final sales = await one(_q(r'''
-        SELECT COALESCE(SUM(total),0) FROM sales WHERE COALESCE(sale_mode,'STOCK_SELL')='STOCK_SELL'
-          AND COALESCE(status,'Completed')!='Cancelled' AND substr(date,1,10) BETWEEN ? AND ?'''));
-      final returns = await one(_q(r'''
-        SELECT COALESCE(SUM(subtotal),0) FROM sales_returns WHERE substr(date,1,10) BETWEEN ? AND ?'''));
-      final cogs = await one(_q(r'''
-        SELECT COALESCE(SUM(sd.qty*sd.cost_price),0) FROM sales_details sd JOIN sales s ON s.id=sd.sale_id
-        WHERE COALESCE(s.sale_mode,'STOCK_SELL')='STOCK_SELL' AND COALESCE(s.status,'Completed')!='Cancelled'
-          AND substr(s.date,1,10) BETWEEN ? AND ?'''));
-      final exp = await one(_q(r'''
-        SELECT COALESCE(SUM(amount),0) FROM expenses WHERE COALESCE(voided,0)=0 AND substr(date,1,10) BETWEEN ? AND ?'''));
-      final net = sales - returns;
-      final gross = net - cogs;
-      return ReportData([
-        ['Sales (net of discount)', fmt(sales)],
-        ['Less: Sales returns', fmt(-returns)],
-        ['Net sales', fmt(net)],
-        ['Less: Cost of goods sold', fmt(-cogs)],
-        ['Gross profit', fmt(gross)],
-        ['Less: Expenses', fmt(-exp)],
-        ['NET PROFIT / (LOSS)', fmt(gross - exp)],
-      ], 'Period $f to $to');
-    },
+    cols: const [
+      RCol('Account Head', 230), RCol('Category / Notes', 170), RCol('Amount (BDT)', 111, right: true),
+    ],
+    run: _runPnl,
   ),
   ReportDef(
     id: 'balance_sheet', group: 'Day Close & Accounts', icon: '⚖️', title: 'Balance Sheet (GL, as of To date)',

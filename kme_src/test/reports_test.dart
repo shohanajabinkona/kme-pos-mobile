@@ -83,7 +83,12 @@ void main() {
         }
       }
       expect(failures, isEmpty, reason: failures.join('\n'));
-      expect(reportCatalog.length, 50, reason: 'all 47 desktop Reports Center entries exist');
+      final screenBacked = reportCatalog.where((d) => d.run == null).toList();
+      expect(screenBacked.map((d) => d.id).toSet(),
+          equals(<String>{'dashboard', 'warranty_mgmt', 'ds_recon'}),
+          reason: 'screen-backed reports are intentional and remain in the catalog');
+      for (final d in screenBacked) expect(d.open, isNotNull, reason: '${d.id} has its screen');
+      expect(reportCatalog.length, 50, reason: 'all 50 Reports Center entries exist');
       print('REPORTS ran=$ran of ${reportCatalog.length}');
 
       Future<ReportData> run(String id) => reportCatalog.firstWhere((d) => d.id == id).run!(db, '2000-01-01', day);
@@ -97,11 +102,11 @@ void main() {
       expect(due.rows.first[6], '50.00', reason: '100 bill - 50 paid');
 
       final pnl = await run('pnl');
-      final byName = {for (final r in pnl.rows) r[0]: r[1]};
-      expect(byName['Net sales'], '100.00');
-      expect(byName['Less: Cost of goods sold'], '-100.00');
-      expect(byName['Less: Expenses'], '-70.00');
-      expect(byName['NET PROFIT / (LOSS)'], '-70.00');
+      final byName = {for (final r in pnl.rows) r[0]: r[2]};
+      expect(byName['Net Invoice Sales'], '100.00');
+      expect(byName['2. FIFO Cost of Goods Sold (Sold)'], '100.00');
+      expect(byName['Expense: Rent'], '70.00');
+      expect(byName['NET PROFIT / LOSS'], '-70.00');
 
       final exp = await run('exp_register');
       expect(exp.rows.length, 1);
@@ -131,7 +136,7 @@ void main() {
     });
   });
 
-  testWidgets('Reports Center screen lists all 47 and a report opens and scrolls', (t) async {
+  testWidgets('Reports Center screen lists all 50 and a report opens and scrolls', (t) async {
     t.view.physicalSize = const Size(390 * 3, 844 * 3);
     t.view.devicePixelRatio = 3;
     addTearDown(t.view.reset);

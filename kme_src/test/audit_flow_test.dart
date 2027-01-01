@@ -75,7 +75,7 @@ void main() {
     check((await AccountsRepository().movements('2000-01-01', day)).any((m) => m.ref == sale.billNo && m.channel == 'Cash' && m.inflow > 0),
         'stock sale: Cash inflow in Accounts ledger');
     check(await journals() > j0, 'stock sale: GL journal posted');
-    final pnl1 = {for (final r in (await run('pnl')).rows) r[0]: r[1]};
+    final pnl1 = {for (final r in (await run('pnl')).rows) r[0]: r[2]};
 
     // ---------- 2. Direct Sell bill ----------
     final j1 = await journals();
@@ -92,7 +92,7 @@ void main() {
     check(!(await run('collection')).rows.any((r) => r.join('|').contains(ds.billNo)), 'DS bill: NOT in Collection report');
     check(!(await AccountsRepository().movements('2000-01-01', day)).any((m) => m.ref == ds.billNo), 'DS bill: NOT in Accounts ledger before reconciliation');
     check(await journals() == j1, 'DS bill: no GL journal before reconciliation');
-    final pnl2 = {for (final r in (await run('pnl')).rows) r[0]: r[1]};
+    final pnl2 = {for (final r in (await run('pnl')).rows) r[0]: r[2]};
     check(pnl2.toString() == pnl1.toString(), 'DS bill: P&L unchanged before reconciliation');
     check((await run('ds_bills')).rows.any((r) => r.join('|').contains(ds.billNo)), 'DS bill: shown in Direct Sell Bills report');
     final ch = (await run('ds_channel')).rows.where((r) => r[0] == 'bKash').toList();
@@ -128,7 +128,7 @@ void main() {
     check('${posted['ds_recon_period']}'.isNotEmpty, 'recon: bill stamped with its period');
     final adj = await run('ds_adjusted');
     check(adj.rows.isNotEmpty, 'recon: Final/Adjusted summary shows the posted period');
-    final pnl3 = {for (final r in (await run('pnl')).rows) r[0]: r[1]};
+    final pnl3 = {for (final r in (await run('pnl')).rows) r[0]: r[2]};
     check(pnl3.toString() != pnl1.toString(), 'recon: P&L now includes Direct Sell result');
     final gl = await db.rawQuery("SELECT SUM(debit) d, SUM(credit) c FROM kme_gl_line");
     check(((gl.first['d'] as num) - (gl.first['c'] as num)).abs() < 0.01, 'GL: total debit == total credit');
