@@ -155,7 +155,12 @@ class _BackupScreenState extends State<BackupScreen> {
     try {
       final result = await _repository.restoreFromFile(path);
       if (!mounted) return;
-      setState(() => _message = 'Restore verified. Safety copy:\n${result.safetyCopyPath}');
+      setState(() {
+        _message = 'Restore verified. Safety copy:\n${result.safetyCopyPath}';
+        // The success dialog stays open until the user acknowledges it;
+        // do not leave the underlying screen spinning while awaiting it.
+        _busy = false;
+      });
       await showDialog<void>(
         context: context,
         barrierDismissible: false,
