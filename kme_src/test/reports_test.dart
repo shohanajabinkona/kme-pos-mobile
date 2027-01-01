@@ -106,7 +106,8 @@ void main() {
       expect(byName['Net Invoice Sales'], '100.00');
       expect(byName['2. FIFO Cost of Goods Sold (Sold)'], '100.00');
       expect(byName['Expense: Rent'], '70.00');
-      expect(byName['NET PROFIT / LOSS'], '-70.00');
+      expect(byName['Less: Output VAT collected'], '-6.98');
+      expect(byName['NET PROFIT / LOSS'], '-76.98');
 
       final exp = await run('exp_register');
       expect(exp.rows.length, 1);
