@@ -53,9 +53,13 @@ jobs:
             echo "## Flutter QA diagnostics"
             echo "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
             echo "### Analyzer"
-            tail -n 250 /tmp/analyze.txt 2>/dev/null || true
+            tail -n 40 /tmp/analyze.txt 2>/dev/null || true
             echo "### Tests"
-            tail -n 350 /tmp/kme-test.log 2>/dev/null || true
+            # Include early exceptions as well as the final summary; a plain
+            # tail loses the account/EOD failures when the suite is verbose.
+            grep -n -B 12 -A 35 -E 'EXCEPTION CAUGHT|Test failed|Expected:|FAIL |DatabaseException|TestFailure' /tmp/kme-test.log 2>/dev/null || true
+            echo "### Test tail"
+            tail -n 100 /tmp/kme-test.log 2>/dev/null || true
           } > /tmp/kme-diagnostics.md
           jq -Rs '{body: .}' /tmp/kme-diagnostics.md > /tmp/kme-diagnostics.json
           curl --fail-with-body -sS -X POST \

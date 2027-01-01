@@ -42,8 +42,19 @@ void main() {
       lines: const [GrnCartLine(code: 'EOD-1', name: 'Eod Item', qty: 10, rate: 100)],
       discount: 0, paidAmount: 0, payMethod: 'Cash');
     final hit = (await ProductRepository().list(query: 'EOD-1')).first;
-    final s1 = await SaleRepository().checkout(cart: [CartLine(hit, 1)], customerName: 'A', customerPhone: '01933333331', discount: 0, paidAmount: 200, paymentMethod: 'Cash', createdBy: 'qa');
-    final s2 = await SaleRepository().checkout(cart: [CartLine(hit, 1)], customerName: 'B', customerPhone: '01933333332', discount: 0, paidAmount: 150, paymentMethod: 'bKash', createdBy: 'qa');
+    // Keep these as exact-total sales.  Checkout correctly converts an
+    // overpayment to advance credit and excludes it from sales.paid_amount;
+    // using 200/150 against a 100-taka bill would test a different feature.
+    final cashItem = Product(
+      code: hit.code, name: hit.name, price: 200,
+      purchasePrice: hit.purchasePrice, stock: hit.stock,
+    );
+    final bankItem = Product(
+      code: hit.code, name: hit.name, price: 150,
+      purchasePrice: hit.purchasePrice, stock: hit.stock,
+    );
+    final s1 = await SaleRepository().checkout(cart: [CartLine(cashItem, 1)], customerName: 'A', customerPhone: '01933333331', discount: 0, paidAmount: 200, paymentMethod: 'Cash', createdBy: 'qa');
+    final s2 = await SaleRepository().checkout(cart: [CartLine(bankItem, 1)], customerName: 'B', customerPhone: '01933333332', discount: 0, paidAmount: 150, paymentMethod: 'bKash', createdBy: 'qa');
     check(s1.billNo.isNotEmpty && s2.billNo.isNotEmpty, 'two sales saved (Cash 200, bKash 150)');
 
     var sys = await repo.systemChannels(day, 'STOCK_SELL');
