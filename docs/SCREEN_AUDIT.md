@@ -44,6 +44,6 @@ The new tests use a 390-logical-pixel-wide test surface. The scanner test mocks 
 
 ## Verification and limits
 
-The audit is part of `.github/workflows/qa.yml`; code checkpoint `5e1c4ac` passed the complete suite in QA run `53205172053`, including the 390 × 844 screen audit, real SQLite backup/restore tests, license startup/hourly expiry tests, and System Speed SQLite tests. See the branch's latest run for subsequent documentation-only checkpoints.
+The audit is part of `.github/workflows/qa.yml`; code checkpoint `573f8ae` passed the complete suite in QA run `53206015196`, including the 390 × 844 screen audit, real SQLite backup/restore tests, license startup/hourly expiry tests, and System Speed SQLite tests. See the branch's latest run for subsequent documentation-only checkpoints.
 
 Still requiring device/integration verification: physical camera scanning, Android ID/license hardware behavior, printers, PDF/share sheets, real file picking, the actual Android documents path, live cloud sync, and APK installation. Direct Sell/store-credit isolation remains a separate focused logic audit. These limits are intentional; a green widget smoke test is not a claim that every device action works.
