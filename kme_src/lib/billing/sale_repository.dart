@@ -1,9 +1,13 @@
+import 'dart:convert';
+
 import '../common/ledger.dart';
+import '../common/party_due.dart';
 import '../purchase/grn_repository.dart';
 import 'package:sqflite/sqflite.dart';
 
 import '../accounting/gl_repository.dart';
 import '../db/database_helper.dart';
+import '../due/due_repository.dart';
 import '../inventory/product_repository.dart';
 import '../membership/membership_repository.dart';
 import '../vat/vat_profile_repository.dart';
@@ -28,6 +32,10 @@ class SaleResult {
   final double aitAmount;
   final double storeCreditUsed;
   final double advanceCreated;
+  final double dueSettled;
+  final String dueReceiptNo;
+  final double tendered;
+  final double change;
   const SaleResult(
     this.billNo,
     this.total,
@@ -37,6 +45,10 @@ class SaleResult {
     this.aitAmount = 0,
     this.storeCreditUsed = 0,
     this.advanceCreated = 0,
+    this.dueSettled = 0,
+    this.dueReceiptNo = '',
+    this.tendered = 0,
+    this.change = 0,
   });
 }
 
@@ -172,6 +184,8 @@ class SaleRepository {
     int memberId = 0,
     String memberPlan = '',
     bool directSell = false,
+    List<DueAllocationRequest> selectedDues = const [],
+    double? tenderedAmount,
   }) async {
     if (cart.isEmpty) {
       throw ArgumentError('Cart is empty');
@@ -489,23 +503,25 @@ class SaleRepository {
       // ~line 9237: "if cphone and not _ds_mode") -- it's isolated by
       // design, so a DS customer's due never shows up in Due Manager.
       if (!directSell && phone.isNotEmpty) {
-        final existing = await txn.query('clients', where: 'phone = ?', whereArgs: [phone], limit: 1);
+        final normalizedPhone = kmeNormalizePhone(phone);
+        final existing = await txn.query(
+          'clients',
+          where: 'phone IN (?,?)',
+          whereArgs: [phone, normalizedPhone],
+          limit: 1,
+        );
         if (existing.isEmpty) {
           await txn.insert('clients', {
             'name': name,
             'phone': phone,
-            'due_amount': due,
+            'due_amount': 0,
             'notes': 'Auto-created from Sale',
           });
-        } else {
-          final prevDue = (existing.first['due_amount'] as num?)?.toDouble() ?? 0;
-          await txn.update(
-            'clients',
-            {'name': name, 'due_amount': prevDue + due},
-            where: 'phone = ?',
-            whereArgs: [phone],
-          );
         }
+        // Recompute from the rollup instead of adding this bill's due to a
+        // cached counter. This also includes collections, returns and any
+        // opening balance already attached to the customer.
+        await kmeSyncClientDue(txn, phone: phone, name: name);
       }
     });
 

@@ -189,6 +189,20 @@ class GrnRepository {
         'ds_recon_id': reconId,
         'created_at': now.toIso8601String(),
       });
+      // kme_iv_grn records recoverable input VAT when the shop has enabled
+      // input credit and supplied an invoice/challan. Read it after the
+      // insert so the GL uses the same document-level amount as the stock
+      // batch trigger, rather than assuming gross cost or guessing a rate.
+      final inputVatRows = await txn.query(
+        'kme_doc_vat',
+        where: "kind='GRN' AND doc_id=?",
+        whereArgs: [grnId],
+        limit: 1,
+      );
+      final inputVat = inputVatRows.isEmpty
+          ? 0.0
+          : (inputVatRows.first['amount'] as num?)?.toDouble() ?? 0.0;
+      final inventoryBase = double.parse((total - inputVat).toStringAsFixed(2));
 
       for (final line in lines) {
         final wStart = line.warrantyStart.isEmpty ? dateStr : line.warrantyStart;
@@ -321,10 +335,16 @@ class GrnRepository {
           srcNo: grnNo,
           description: 'GRN $grnNo - $vendorName (inv ${invoiceNo.isEmpty ? '-' : invoiceNo})',
           lines: [
-            GlLineInput(accountCode: isDsRecon ? '5110' : '1310', debit: total, memo: isDsRecon ? 'Direct-sell cost' : 'Stock received at cost'),
+            GlLineInput(
+              accountCode: isDsRecon ? '5110' : '1310',
+              debit: inventoryBase,
+              memo: isDsRecon ? 'Direct-sell cost' : 'Stock received at cost (net of input VAT)',
+            ),
+            if (inputVat > 0.004)
+              GlLineInput(accountCode: '2120', debit: inputVat, memo: 'Input VAT on GRN'),
             GlLineInput(accountCode: '2210', credit: total, memo: 'Vendor bill'),
           ],
-          note: 'gross ${total.toStringAsFixed(2)} / input VAT 0.00',
+          note: 'gross ${total.toStringAsFixed(2)} / input VAT ${inputVat.toStringAsFixed(2)}',
         );
       }
     }

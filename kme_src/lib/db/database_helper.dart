@@ -1,4 +1,5 @@
 import '../inventory/demo_stock_repository.dart';
+import '../common/party_due.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -54,9 +55,9 @@ class DatabaseHelper {
   Future<Database> _open() async {
     final dbPath = testPath ?? p.join((await getApplicationDocumentsDirectory()).path, 'kme_pos.db');
 
-    return openDatabase(
+    final db = await openDatabase(
       dbPath,
-      version: 1,
+      version: 2,
       onConfigure: (db) async {
         // same WAL intent as the desktop app (kme.py opens connections
         // with WAL mode for concurrent reader/writer access)
@@ -70,20 +71,115 @@ class DatabaseHelper {
         await db.execute('PRAGMA foreign_keys=ON');
       },
       onCreate: (db, version) async {
-        final schemaSql = await rootBundle.loadString('assets/schema.sql');
-        final batch = db.batch();
-        for (final rawStmt in _splitStatements(schemaSql)) {
-          final stmt = rawStmt.trim();
-          if (stmt.isEmpty) continue;
-          batch.execute(stmt);
-        }
-        await batch.commit(noResult: true);
+        await _executeSchema(db);
         await _seedGlAndVat(db);
         await _seedMembershipPlans(db);
         await _seedExpenseCategories(db);
         await DemoStockRepository.seedInto(db); // desktop-style starter stock (Clear Demo removes it)
       },
+      onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 2) await _repairDesktopObjects(db);
+      },
     );
+    await kmeReconcileAllClientDues(db);
+    return db;
+  }
+
+  static bool _isSearchObject(String statement) => RegExp(
+        r'fts_(?:clients|grn|products|purchases|sales|service)|trg_fts_',
+        caseSensitive: false,
+      ).hasMatch(statement);
+
+  static bool _isTriggerObject(String statement) => RegExp(
+        r'^(?:DROP\s+TRIGGER\s+IF\s+EXISTS|CREATE\s+TRIGGER)',
+        caseSensitive: false,
+      ).hasMatch(statement);
+
+  /// Executes the core schema in one batch, then installs optional FTS5
+  /// objects separately. Some Android SQLite builds do not include FTS5;
+  /// search is an enhancement there, while the financial schema must still
+  /// open and work. Python schema validation covers the SQL itself.
+  Future<void> _executeSchema(Database db) async {
+    final schemaSql = await rootBundle.loadString('assets/schema.sql');
+    final statements = _splitStatements(schemaSql)
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
+    final batch = db.batch();
+    for (final stmt in statements) {
+      if (!_isSearchObject(stmt)) batch.execute(stmt);
+    }
+    await batch.commit(noResult: true);
+    await _installSearchObjects(db, statements);
+  }
+
+  /// Upgrades the v1 mobile database without replaying table creation or
+  /// seeds. Reinstalling trigger definitions is idempotent and also fixes
+  /// the v1 financial rollup omissions. FTS objects use the same optional
+  /// installation path as a fresh install.
+  Future<void> _repairDesktopObjects(Database db) async {
+    final schemaSql = await rootBundle.loadString('assets/schema.sql');
+    final statements = _splitStatements(schemaSql)
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
+    final batch = db.batch();
+    for (final stmt in statements) {
+      if (_isTriggerObject(stmt) && !_isSearchObject(stmt)) batch.execute(stmt);
+    }
+    await batch.commit(noResult: true);
+    await _installSearchObjects(db, statements);
+  }
+
+  Future<void> _installSearchObjects(Database db, List<String> statements) async {
+    for (final stmt in statements) {
+      if (!_isSearchObject(stmt)) continue;
+      final virtual = RegExp(
+        r'CREATE\s+VIRTUAL\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(fts_\w+)',
+        caseSensitive: false,
+      ).firstMatch(stmt);
+      if (virtual != null) {
+        try {
+          await db.execute(stmt);
+        } catch (_) {
+          // FTS5 is optional on the device SQLite build.
+        }
+        continue;
+      }
+      final upper = stmt.toUpperCase();
+      if (upper.startsWith('DROP TRIGGER')) {
+        try {
+          await db.execute(stmt);
+        } catch (_) {
+          // Dropping an optional search trigger is best-effort as well.
+        }
+        continue;
+      }
+      if (!upper.startsWith('CREATE TRIGGER')) continue;
+      final prefix = RegExp(r'trg_fts_(cli|grn|prod|pur|sales|srv)', caseSensitive: false)
+          .firstMatch(stmt);
+      if (prefix == null) continue;
+      final table = switch (prefix.group(1)!.toLowerCase()) {
+        'cli' => 'fts_clients',
+        'grn' => 'fts_grn',
+        'prod' => 'fts_products',
+        'pur' => 'fts_purchases',
+        'sales' => 'fts_sales',
+        'srv' => 'fts_service',
+        _ => '',
+      };
+      if (table.isEmpty) continue;
+      final exists = await db.rawQuery(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+        [table],
+      );
+      if (exists.isEmpty) continue;
+      try {
+        await db.execute(stmt);
+      } catch (_) {
+        // Keep the rest of the database usable if this optional index fails.
+      }
+    }
   }
 
   /// Mirrors kme.py's `kme_gl_seed()`: idempotently inserts the chart of
@@ -108,6 +204,11 @@ class DatabaseHelper {
         'created_at': '',
       });
     }
+    batch.insert(
+      'meta',
+      {'key': 'input_vat_rate', 'value': '0'},
+      conflictAlgorithm: ConflictAlgorithm.ignore,
+    );
     for (final row in kVatRates2026) {
       batch.insert('kme_vat_rates', {
         'category': row[0],

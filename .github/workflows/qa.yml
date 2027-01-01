@@ -3,7 +3,9 @@ name: QA - real form entries
 on:
   workflow_dispatch: {}
   push:
-    branches: [ qa/** ]
+    # Run the restored source tests on Arena's active branch as well as the
+    # original QA line. The workflow is intentionally not gated to main.
+    branches: [ qa/**, arena/** ]
 
 jobs:
   qa:

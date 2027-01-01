@@ -1,5 +1,8 @@
+import 'dart:convert';
+
 import '../common/ledger.dart';
 import '../common/date_range.dart';
+import '../common/party_due.dart';
 import 'package:sqflite/sqflite.dart';
 
 import '../accounting/gl_repository.dart';
@@ -11,6 +14,33 @@ class DuePartyRow {
   final String partyPhone;
   final double liveDue;
   const DuePartyRow(this.partyKey, this.partyName, this.partyPhone, this.liveDue);
+}
+
+/// A checkout request to apply money to one old invoice, or to OPENING for
+/// the customer's unlinked opening balance.
+class DueAllocationRequest {
+  final String billNo;
+  final double amount;
+  const DueAllocationRequest(this.billNo, this.amount);
+}
+
+class DueInvoiceRow {
+  final int id;
+  final String billNo;
+  final String date;
+  final double total;
+  final double paidAmount;
+  final double liveDue;
+  final bool isOpening;
+  const DueInvoiceRow({
+    required this.id,
+    required this.billNo,
+    required this.date,
+    required this.total,
+    required this.paidAmount,
+    required this.liveDue,
+    this.isOpening = false,
+  });
 }
 
 /// Reads live due balances straight from `party_due_rollup` -- the
@@ -46,9 +76,9 @@ class DueRepository {
     }
     final rows = await db.rawQuery('''
       SELECT party_key, party_name, party_phone,
-             (invoice_due - collected_amt - due_discount + return_due_adj) AS live_due
+             (invoice_due - collected_amt - due_discount - return_due_adj) AS live_due
       FROM party_due_rollup
-      WHERE (invoice_due - collected_amt - due_discount + return_due_adj) > 0.5
+      WHERE (invoice_due - collected_amt - due_discount - return_due_adj) > 0.5
       ${extra.isEmpty ? '' : 'AND ' + extra.join(' AND ')}
       ORDER BY live_due DESC
     ''', xa);
@@ -60,6 +90,115 @@ class DueRepository {
               (r['live_due'] as num).toDouble(),
             ))
         .toList();
+  }
+
+  /// Invoice-level open dues used by checkout and the Due Manager. Allocations
+  /// are read from allocated_json rather than subtracting every collection
+  /// from every invoice; unallocated collections remain party-level receipts.
+  Future<List<DueInvoiceRow>> openInvoices({String phone = '', String name = ''}) async {
+    return openInvoicesWithExecutor(await _db, phone: phone, name: name);
+  }
+
+  Future<List<DueInvoiceRow>> openInvoicesWithExecutor(
+    DatabaseExecutor db, {
+    String phone = '',
+    String name = '',
+  }) async {
+    final normalizedPhone = kmeNormalizePhone(phone);
+    final nameKey = name.trim().replaceAll(RegExp(r'\s+'), ' ').toLowerCase();
+    if (normalizedPhone.isEmpty && (nameKey.isEmpty || nameKey == 'walking customer')) return const [];
+
+    bool matches(String rawPhone, String rawName) {
+      final candidatePhone = kmeNormalizePhone(rawPhone);
+      final candidateName = rawName.trim().replaceAll(RegExp(r'\s+'), ' ').toLowerCase();
+      if (normalizedPhone.isNotEmpty) {
+        if (candidatePhone == normalizedPhone) return true;
+        return candidatePhone.isEmpty && nameKey.isNotEmpty && nameKey != 'walking customer' && candidateName == nameKey;
+      }
+      return nameKey.isNotEmpty && nameKey != 'walking customer' && candidateName == nameKey;
+    }
+
+    final sales = await db.rawQuery(
+      "SELECT id,date,bill_no,total,paid_amount,due_amount,customer_phone,customer_name FROM sales "
+      "WHERE COALESCE(sale_mode,'STOCK_SELL')='STOCK_SELL' AND COALESCE(status,'Completed')!='Cancelled' "
+      'AND COALESCE(due_amount,0)>0.001 ORDER BY date,id',
+    );
+    final candidates = <Map<String, Object?>>[
+      for (final row in sales)
+        if (matches('${row['customer_phone'] ?? ''}', '${row['customer_name'] ?? ''}')) row,
+    ];
+    final billNumbers = candidates.map((r) => '${r['bill_no'] ?? ''}').toSet();
+    final allocated = <String, double>{};
+    final collections = await db.rawQuery(
+      'SELECT customer_phone,customer_name,allocated_json FROM customer_due_collections',
+    );
+    for (final row in collections) {
+      if (!matches('${row['customer_phone'] ?? ''}', '${row['customer_name'] ?? ''}')) continue;
+      final raw = '${row['allocated_json'] ?? ''}'.trim();
+      if (raw.isEmpty) continue;
+      try {
+        for (final item in jsonDecode(raw) as List) {
+          if (item is! Map) continue;
+          final bill = '${item['bill_no'] ?? ''}';
+          if (billNumbers.contains(bill)) {
+            allocated[bill] = (allocated[bill] ?? 0) + (item['applied'] is num ? (item['applied'] as num).toDouble() : 0.0);
+          }
+        }
+      } catch (_) {
+        // Ignore a malformed legacy allocation, as the desktop does.
+      }
+    }
+    final returned = <String, double>{};
+    final returns = await db.rawQuery('SELECT original_bill_no,adjust_due_amount FROM sales_returns');
+    for (final row in returns) {
+      final bill = '${row['original_bill_no'] ?? ''}';
+      if (billNumbers.contains(bill)) {
+        returned[bill] = (returned[bill] ?? 0) + ((row['adjust_due_amount'] as num?)?.toDouble() ?? 0);
+      }
+    }
+
+    final result = <DueInvoiceRow>[];
+    var invoiceOpenTotal = 0.0;
+    for (final row in candidates) {
+      final bill = '${row['bill_no'] ?? ''}';
+      final live = ((row['due_amount'] as num?)?.toDouble() ?? 0)
+          - (allocated[bill] ?? 0)
+          - (returned[bill] ?? 0);
+      if (live <= 0.001) continue;
+      final rounded = double.parse(live.toStringAsFixed(2));
+      invoiceOpenTotal += rounded;
+      result.add(DueInvoiceRow(
+        id: row['id'] as int,
+        billNo: bill,
+        date: '${row['date'] ?? ''}',
+        total: (row['total'] as num?)?.toDouble() ?? 0,
+        paidAmount: (row['paid_amount'] as num?)?.toDouble() ?? 0,
+        liveDue: rounded,
+      ));
+    }
+
+    // The desktop exposes any client-level balance not represented by an
+    // invoice as a final OPENING / UNLINKED DUE selection.
+    final clients = await db.query('clients', columns: ['name', 'phone', 'due_amount']);
+    var clientDue = 0.0;
+    for (final row in clients) {
+      if (matches('${row['phone'] ?? ''}', '${row['name'] ?? ''}')) {
+        clientDue += (row['due_amount'] as num?)?.toDouble() ?? 0;
+      }
+    }
+    final opening = clientDue - invoiceOpenTotal;
+    if (opening > 0.001) {
+      result.add(DueInvoiceRow(
+        id: 0,
+        billNo: 'OPENING',
+        date: 'opening',
+        total: 0,
+        paidAmount: 0,
+        liveDue: double.parse(opening.toStringAsFixed(2)),
+        isOpening: true,
+      ));
+    }
+    return result;
   }
 
   /// Records a due collection -- inserts into customer_due_collections,
@@ -103,16 +242,11 @@ class DueRepository {
         'due_discount': disc,
       });
 
-      // keep clients.due_amount roughly in sync for any screen that reads
-      // the clients table directly (party_due_rollup stays the source of
-      // truth either way, via the trigger above)
-      if (customerPhone.isNotEmpty) {
-        final rows = await txn.query('clients', where: 'phone = ?', whereArgs: [customerPhone], limit: 1);
-        if (rows.isNotEmpty) {
-          final prev = (rows.first['due_amount'] as num?)?.toDouble() ?? 0;
-          final updated = (prev - paid).clamp(0, double.infinity).toDouble();
-          await txn.update('clients', {'due_amount': updated}, where: 'phone = ?', whereArgs: [customerPhone]);
-        }
+      // Keep the clients cache synchronized from the same live-due source
+      // used by Due Manager and reports, including due discounts, returns,
+      // normalized phone variants and opening allocations.
+      if (customerPhone.isNotEmpty || customerName.trim().isNotEmpty) {
+        await kmeSyncClientDue(txn, phone: customerPhone, name: customerName);
       }
 
       await logLedger(txn, entryType: 'DUE_COLLECTION', refNo: receiptNo, partyType: 'customer', partyName: customerName, partyPhone: customerPhone,

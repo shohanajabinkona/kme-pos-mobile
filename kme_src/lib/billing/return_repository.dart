@@ -1,4 +1,5 @@
 import '../common/ledger.dart';
+import '../common/party_due.dart';
 import 'package:sqflite/sqflite.dart';
 
 import '../accounting/gl_repository.dart';
@@ -354,6 +355,9 @@ class ReturnRepository {
 
       await logLedger(txn, entryType: 'SALES_RETURN', refNo: retNo, partyType: 'customer', partyName: customerName, partyPhone: customerPhone,
           credit: refundTotal, method: refundMode, note: 'Return against $originalBillNo', meta: {'original_bill': originalBillNo});
+      if (customerPhone.isNotEmpty || customerName.trim().isNotEmpty) {
+        await kmeSyncClientDue(txn, phone: customerPhone, name: customerName);
+      }
       return retNo;
     });
   }

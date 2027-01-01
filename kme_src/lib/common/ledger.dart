@@ -4,6 +4,7 @@
 import 'dart:convert';
 
 import 'package:sqflite/sqflite.dart';
+import 'party_due.dart';
 
 Future<void> logLedger(
   DatabaseExecutor t, {
@@ -22,10 +23,8 @@ Future<void> logLedger(
   String createdBy = 'mobile',
 }) async {
   double bal = 0;
-  if (partyPhone.isNotEmpty) {
-    final r = await t.rawQuery(
-        'SELECT (invoice_due - collected_amt - due_discount + return_due_adj) AS d FROM party_due_rollup WHERE party_phone=? LIMIT 1', [partyPhone]);
-    if (r.isNotEmpty) bal = (r.first['d'] as num?)?.toDouble() ?? 0;
+  if (partyPhone.isNotEmpty || partyName.isNotEmpty) {
+    bal = await kmeLiveDueBalance(t, phone: partyPhone, name: partyName);
   }
   await t.insert('transaction_ledger', {
     'ts': DateTime.now().toIso8601String().substring(0, 19).replaceFirst('T', ' '),

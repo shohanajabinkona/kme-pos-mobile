@@ -1416,6 +1416,20 @@ CREATE INDEX IF NOT EXISTS idx_ledger_ts ON transaction_ledger(ts);
 CREATE INDEX IF NOT EXISTS idx_pdr_kphone ON party_due_rollup(k_phone);
 CREATE INDEX IF NOT EXISTS idx_pdr_kname ON party_due_rollup(k_name);
 
+-- Desktop FTS5 search indexes (installed opportunistically by DatabaseHelper).
+
+CREATE VIRTUAL TABLE fts_clients USING fts5(name, phone, company, address, notes, tokenize='unicode61');
+
+CREATE VIRTUAL TABLE fts_grn USING fts5(grn_no, vendor_name, invoice_no, notes, tokenize='unicode61');
+
+CREATE VIRTUAL TABLE fts_products USING fts5(code, name, uom, primary_barcode, tokenize='unicode61');
+
+CREATE VIRTUAL TABLE fts_purchases USING fts5(code, name, vendor_name, grn_no, tokenize='unicode61');
+
+CREATE VIRTUAL TABLE fts_sales USING fts5(bill_no, customer_name, customer_phone, payment_method, details, tokenize='unicode61');
+
+CREATE VIRTUAL TABLE fts_service USING fts5(ticket_no, client_name, client_phone, product_name, model, serial, fault_desc, technician, tokenize='unicode61');
+
 -- Financial rollup and customer-live-due triggers ported from the selected desktop v7.68 baseline.
 -- The party-due definitions include the desktop v7.59 cancellation/identity updates.
 
@@ -1868,6 +1882,234 @@ CREATE TRIGGER trg_party_due_ret_upd AFTER UPDATE ON sales_returns
                     return_due_adj = return_due_adj + excluded.return_due_adj,
                     updated_at = excluded.updated_at;
             END;
+
+
+-- Additional desktop history, VAT, purchase and FTS triggers.
+
+DROP TRIGGER IF EXISTS kme_aob_delete;
+
+CREATE TRIGGER IF NOT EXISTS kme_aob_delete AFTER DELETE ON account_opening_balances BEGIN
+          INSERT INTO kme_balance_events(kind,source_id,party_key,effective_date,delta,note)
+          VALUES('ACCOUNT',OLD.id,OLD.channel,datetime('now','localtime'),-OLD.amount,'Account opening removed'); END;
+
+DROP TRIGGER IF EXISTS kme_aob_insert;
+
+CREATE TRIGGER IF NOT EXISTS kme_aob_insert AFTER INSERT ON account_opening_balances BEGIN
+          INSERT INTO kme_balance_events(kind,source_id,party_key,effective_date,delta,note)
+          VALUES('ACCOUNT',NEW.id,NEW.channel,COALESCE(NULLIF(NEW.as_on,''),date('now','localtime')),NEW.amount,'Account opening set'); END;
+
+DROP TRIGGER IF EXISTS kme_aob_update;
+
+CREATE TRIGGER IF NOT EXISTS kme_aob_update AFTER UPDATE OF amount ON account_opening_balances WHEN NEW.amount!=OLD.amount BEGIN
+          INSERT INTO kme_balance_events(kind,source_id,party_key,effective_date,delta,note)
+          VALUES('ACCOUNT',NEW.id,NEW.channel,datetime('now','localtime'),NEW.amount-OLD.amount,'Account opening adjustment'); END;
+
+DROP TRIGGER IF EXISTS kme_iv_batch;
+
+CREATE TRIGGER IF NOT EXISTS kme_iv_batch AFTER INSERT ON product_batches WHEN EXISTS(SELECT 1 FROM kme_doc_vat WHERE kind='GRN' AND doc_id=NEW.grn_id AND amount>0) BEGIN UPDATE product_batches SET effective_rate=ROUND(COALESCE(NEW.effective_rate,NEW.purchase_rate)*(SELECT (h.total-v.amount)/h.total FROM grn_header h JOIN kme_doc_vat v ON v.kind='GRN' AND v.doc_id=h.id WHERE h.id=NEW.grn_id),4) WHERE batch_id=NEW.batch_id; END;
+
+DROP TRIGGER IF EXISTS kme_iv_exp_del;
+
+CREATE TRIGGER IF NOT EXISTS kme_iv_exp_del AFTER DELETE ON expenses BEGIN DELETE FROM kme_doc_vat WHERE kind='EXP' AND doc_id=OLD.id; END;
+
+DROP TRIGGER IF EXISTS kme_iv_exp_i;
+
+CREATE TRIGGER IF NOT EXISTS kme_iv_exp_i AFTER INSERT ON expenses BEGIN DELETE FROM kme_doc_vat WHERE kind='EXP' AND doc_id=NEW.id; INSERT INTO kme_doc_vat(kind,doc_id,amount) SELECT 'EXP', NEW.id, NEW.tax_amount WHERE CAST(COALESCE((SELECT value FROM meta WHERE key='input_vat_rate'),'0') AS REAL)>0 AND TRIM(COALESCE(NEW.ref_no,''))<>'' AND COALESCE(NEW.tax_amount,0)>0; END;
+
+DROP TRIGGER IF EXISTS kme_iv_exp_u;
+
+CREATE TRIGGER IF NOT EXISTS kme_iv_exp_u AFTER UPDATE OF tax_amount, ref_no ON expenses BEGIN DELETE FROM kme_doc_vat WHERE kind='EXP' AND doc_id=NEW.id; INSERT INTO kme_doc_vat(kind,doc_id,amount) SELECT 'EXP', NEW.id, NEW.tax_amount WHERE CAST(COALESCE((SELECT value FROM meta WHERE key='input_vat_rate'),'0') AS REAL)>0 AND TRIM(COALESCE(NEW.ref_no,''))<>'' AND COALESCE(NEW.tax_amount,0)>0; END;
+
+DROP TRIGGER IF EXISTS kme_iv_grn;
+
+CREATE TRIGGER IF NOT EXISTS kme_iv_grn AFTER INSERT ON grn_header WHEN CAST(COALESCE((SELECT value FROM meta WHERE key='input_vat_rate'),'0') AS REAL)>0 AND COALESCE((SELECT value FROM meta WHERE key='grn_vat_choice'),'')<>'WITHOUT' AND (TRIM(COALESCE(NEW.invoice_no,''))<>'' OR TRIM(COALESCE(NEW.challan_no,''))<>'') AND COALESCE(NEW.source,'') NOT IN ('AUTO','MIGRATED') AND COALESCE(NEW.vendor_name,'') NOT IN ('Initial Stock','Direct Inventory Add') BEGIN INSERT OR REPLACE INTO kme_doc_vat(kind,doc_id,amount) VALUES ('GRN', NEW.id, ROUND(NEW.total - NEW.total/(1+CAST(COALESCE((SELECT value FROM meta WHERE key='input_vat_rate'),'0') AS REAL)/100.0),2)); END;
+
+DROP TRIGGER IF EXISTS kme_iv_grn_del;
+
+CREATE TRIGGER IF NOT EXISTS kme_iv_grn_del AFTER DELETE ON grn_header BEGIN DELETE FROM kme_doc_vat WHERE kind='GRN' AND doc_id=OLD.id; END;
+
+DROP TRIGGER IF EXISTS kme_ob_delete;
+
+CREATE TRIGGER IF NOT EXISTS kme_ob_delete AFTER DELETE ON party_opening_balances BEGIN
+          INSERT INTO kme_balance_events(kind,source_id,party_key,effective_date,delta,note)
+          VALUES(OLD.party_type,OLD.id,OLD.party_key,datetime('now','localtime'),-OLD.amount,'Opening removed'); END;
+
+DROP TRIGGER IF EXISTS kme_ob_insert;
+
+CREATE TRIGGER IF NOT EXISTS kme_ob_insert AFTER INSERT ON party_opening_balances BEGIN
+          INSERT INTO kme_balance_events(kind,source_id,party_key,effective_date,delta,note)
+          VALUES(NEW.party_type,NEW.id,NEW.party_key,COALESCE(NULLIF(NEW.as_on,''),date('now','localtime')),NEW.amount,'Opening set'); END;
+
+DROP TRIGGER IF EXISTS kme_ob_update;
+
+CREATE TRIGGER IF NOT EXISTS kme_ob_update AFTER UPDATE OF amount ON party_opening_balances WHEN NEW.amount!=OLD.amount BEGIN
+          INSERT INTO kme_balance_events(kind,source_id,party_key,effective_date,delta,note)
+          VALUES(NEW.party_type,NEW.id,NEW.party_key,datetime('now','localtime'),NEW.amount-OLD.amount,'Opening adjustment'); END;
+
+DROP TRIGGER IF EXISTS kme_sc_delete;
+
+CREATE TRIGGER IF NOT EXISTS kme_sc_delete AFTER DELETE ON store_credits BEGIN
+          INSERT INTO kme_credit_events(credit_id,effective_date,delta,note)
+          VALUES(OLD.id,datetime('now','localtime'),-OLD.balance,'Credit removed'); END;
+
+DROP TRIGGER IF EXISTS kme_sc_insert;
+
+CREATE TRIGGER IF NOT EXISTS kme_sc_insert AFTER INSERT ON store_credits BEGIN
+          INSERT INTO kme_credit_events(credit_id,effective_date,delta,note)
+          VALUES(NEW.id,COALESCE(NULLIF(NEW.created_at,''),NULLIF(NEW.date,''),datetime('now','localtime')),NEW.balance,'Credit issued'); END;
+
+DROP TRIGGER IF EXISTS kme_sc_update;
+
+CREATE TRIGGER IF NOT EXISTS kme_sc_update AFTER UPDATE OF balance ON store_credits WHEN NEW.balance!=OLD.balance BEGIN
+          INSERT INTO kme_credit_events(credit_id,effective_date,delta,note)
+          VALUES(NEW.id,CASE WHEN COALESCE(NEW.used_at,'')!=COALESCE(OLD.used_at,'') AND COALESCE(NEW.used_at,'')!='' THEN NEW.used_at ELSE datetime('now','localtime') END,NEW.balance-OLD.balance,'Credit balance changed'); END;
+
+DROP TRIGGER IF EXISTS trg_fts_cli_del;
+
+CREATE TRIGGER IF NOT EXISTS trg_fts_cli_del AFTER DELETE ON clients BEGIN
+                    DELETE FROM fts_clients WHERE rowid = OLD.id;
+                END;
+
+DROP TRIGGER IF EXISTS trg_fts_cli_ins;
+
+CREATE TRIGGER IF NOT EXISTS trg_fts_cli_ins AFTER INSERT ON clients BEGIN
+                    INSERT INTO fts_clients(rowid, name, phone, company, address, notes)
+                    VALUES (NEW.id, COALESCE(NEW.name,''), COALESCE(NEW.phone,''), COALESCE(NEW.company,''), COALESCE(NEW.address,''), COALESCE(NEW.notes,''));
+                END;
+
+DROP TRIGGER IF EXISTS trg_fts_cli_upd;
+
+CREATE TRIGGER IF NOT EXISTS trg_fts_cli_upd AFTER UPDATE OF address, company, name, notes, phone ON clients BEGIN
+                    DELETE FROM fts_clients WHERE rowid = OLD.id;
+                    INSERT INTO fts_clients(rowid, name, phone, company, address, notes)
+                    VALUES (NEW.id, COALESCE(NEW.name,''), COALESCE(NEW.phone,''), COALESCE(NEW.company,''), COALESCE(NEW.address,''), COALESCE(NEW.notes,''));
+                END;
+
+DROP TRIGGER IF EXISTS trg_fts_grn_del;
+
+CREATE TRIGGER IF NOT EXISTS trg_fts_grn_del AFTER DELETE ON grn_header BEGIN
+                        DELETE FROM fts_grn WHERE rowid = OLD.id;
+                    END;
+
+DROP TRIGGER IF EXISTS trg_fts_grn_ins;
+
+CREATE TRIGGER IF NOT EXISTS trg_fts_grn_ins AFTER INSERT ON grn_header BEGIN
+                        INSERT INTO fts_grn(rowid, grn_no, vendor_name, invoice_no, notes)
+                        VALUES (NEW.id, COALESCE(NEW.grn_no,''), COALESCE(NEW.vendor_name,''), COALESCE(NEW.invoice_no,''), COALESCE(NEW.notes,''));
+                    END;
+
+DROP TRIGGER IF EXISTS trg_fts_grn_upd;
+
+CREATE TRIGGER IF NOT EXISTS trg_fts_grn_upd AFTER UPDATE OF grn_no, invoice_no, notes, vendor_name ON grn_header BEGIN
+                        DELETE FROM fts_grn WHERE rowid = OLD.id;
+                        INSERT INTO fts_grn(rowid, grn_no, vendor_name, invoice_no, notes)
+                        VALUES (NEW.id, COALESCE(NEW.grn_no,''), COALESCE(NEW.vendor_name,''), COALESCE(NEW.invoice_no,''), COALESCE(NEW.notes,''));
+                    END;
+
+DROP TRIGGER IF EXISTS trg_fts_prod_del;
+
+CREATE TRIGGER IF NOT EXISTS trg_fts_prod_del AFTER DELETE ON products BEGIN
+                    DELETE FROM fts_products WHERE rowid = OLD.rowid;
+                END;
+
+DROP TRIGGER IF EXISTS trg_fts_prod_ins;
+
+CREATE TRIGGER IF NOT EXISTS trg_fts_prod_ins AFTER INSERT ON products BEGIN
+                    INSERT INTO fts_products(rowid, code, name, uom, primary_barcode)
+                    VALUES (NEW.rowid, COALESCE(NEW.code,''), COALESCE(NEW.name,''), COALESCE(NEW.uom,''), COALESCE(NEW.primary_barcode,''));
+                END;
+
+DROP TRIGGER IF EXISTS trg_fts_prod_upd;
+
+CREATE TRIGGER IF NOT EXISTS trg_fts_prod_upd AFTER UPDATE OF code, name, primary_barcode, uom ON products BEGIN
+                    DELETE FROM fts_products WHERE rowid = OLD.rowid;
+                    INSERT INTO fts_products(rowid, code, name, uom, primary_barcode)
+                    VALUES (NEW.rowid, COALESCE(NEW.code,''), COALESCE(NEW.name,''), COALESCE(NEW.uom,''), COALESCE(NEW.primary_barcode,''));
+                END;
+
+DROP TRIGGER IF EXISTS trg_fts_pur_del;
+
+CREATE TRIGGER IF NOT EXISTS trg_fts_pur_del AFTER DELETE ON purchases BEGIN
+                    DELETE FROM fts_purchases WHERE rowid = OLD.id;
+                END;
+
+DROP TRIGGER IF EXISTS trg_fts_pur_ins;
+
+CREATE TRIGGER IF NOT EXISTS trg_fts_pur_ins AFTER INSERT ON purchases BEGIN
+                    DELETE FROM fts_purchases WHERE rowid = NEW.id;
+                    INSERT INTO fts_purchases(rowid, code, name, vendor_name, grn_no)
+                    VALUES (NEW.id, COALESCE(NEW.code,''), COALESCE(NEW.name,''), COALESCE(NEW.vendor_name,''),
+                            COALESCE(NULLIF(NEW.grn_no,''), (SELECT grn_no FROM purchases WHERE id = NEW.id), ''));
+                END;
+
+DROP TRIGGER IF EXISTS trg_fts_pur_upd;
+
+CREATE TRIGGER IF NOT EXISTS trg_fts_pur_upd AFTER UPDATE OF code, grn_no, name, vendor_name ON purchases BEGIN
+                    DELETE FROM fts_purchases WHERE rowid = OLD.id;
+                    INSERT INTO fts_purchases(rowid, code, name, vendor_name, grn_no)
+                    VALUES (NEW.id, COALESCE(NEW.code,''), COALESCE(NEW.name,''), COALESCE(NEW.vendor_name,''), COALESCE(NEW.grn_no,''));
+                END;
+
+DROP TRIGGER IF EXISTS trg_fts_sales_del;
+
+CREATE TRIGGER IF NOT EXISTS trg_fts_sales_del AFTER DELETE ON sales BEGIN
+                    DELETE FROM fts_sales WHERE rowid = OLD.id;
+                END;
+
+DROP TRIGGER IF EXISTS trg_fts_sales_ins;
+
+CREATE TRIGGER IF NOT EXISTS trg_fts_sales_ins AFTER INSERT ON sales BEGIN
+                    INSERT INTO fts_sales(rowid, bill_no, customer_name, customer_phone, payment_method, details)
+                    VALUES (NEW.id, COALESCE(NEW.bill_no,''), COALESCE(NEW.customer_name,''), COALESCE(NEW.customer_phone,''), COALESCE(NEW.payment_method,''), COALESCE(NEW.details,''));
+                END;
+
+DROP TRIGGER IF EXISTS trg_fts_sales_upd;
+
+CREATE TRIGGER IF NOT EXISTS trg_fts_sales_upd AFTER UPDATE OF bill_no, customer_name, customer_phone, details, payment_method ON sales BEGIN
+                    DELETE FROM fts_sales WHERE rowid = OLD.id;
+                    INSERT INTO fts_sales(rowid, bill_no, customer_name, customer_phone, payment_method, details)
+                    VALUES (NEW.id, COALESCE(NEW.bill_no,''), COALESCE(NEW.customer_name,''), COALESCE(NEW.customer_phone,''), COALESCE(NEW.payment_method,''), COALESCE(NEW.details,''));
+                END;
+
+DROP TRIGGER IF EXISTS trg_fts_srv_del;
+
+CREATE TRIGGER IF NOT EXISTS trg_fts_srv_del AFTER DELETE ON service_tickets BEGIN
+                        DELETE FROM fts_service WHERE rowid = OLD.id;
+                    END;
+
+DROP TRIGGER IF EXISTS trg_fts_srv_ins;
+
+CREATE TRIGGER IF NOT EXISTS trg_fts_srv_ins AFTER INSERT ON service_tickets BEGIN
+                        INSERT INTO fts_service(rowid, ticket_no, client_name, client_phone, product_name, model, serial, fault_desc, technician)
+                        VALUES (NEW.id, COALESCE(NEW.ticket_no,''), COALESCE(NEW.client_name,''), COALESCE(NEW.client_phone,''), COALESCE(NEW.product_name,''), COALESCE(NEW.model,''), COALESCE(NEW.serial,''), COALESCE(NEW.fault_desc,''), COALESCE(NEW.technician,''));
+                    END;
+
+DROP TRIGGER IF EXISTS trg_fts_srv_upd;
+
+CREATE TRIGGER IF NOT EXISTS trg_fts_srv_upd AFTER UPDATE OF client_name, client_phone, fault_desc, model, product_name, serial, technician, ticket_no ON service_tickets BEGIN
+                        DELETE FROM fts_service WHERE rowid = OLD.id;
+                        INSERT INTO fts_service(rowid, ticket_no, client_name, client_phone, product_name, model, serial, fault_desc, technician)
+                        VALUES (NEW.id, COALESCE(NEW.ticket_no,''), COALESCE(NEW.client_name,''), COALESCE(NEW.client_phone,''), COALESCE(NEW.product_name,''), COALESCE(NEW.model,''), COALESCE(NEW.serial,''), COALESCE(NEW.fault_desc,''), COALESCE(NEW.technician,''));
+                    END;
+
+DROP TRIGGER IF EXISTS trg_purchase_grn;
+
+CREATE TRIGGER IF NOT EXISTS trg_purchase_grn AFTER INSERT ON purchases
+                WHEN COALESCE(NEW.grn_no, '') = '' AND COALESCE(NEW.vendor_name, '') NOT IN ('Initial Stock', 'Direct Inventory Add')
+                BEGIN
+                    INSERT INTO grn_header (grn_no, date, vendor_name, invoice_no, subtotal, discount, total,
+                                            paid_amount, due_amount, status, source, notes, created_at)
+                    VALUES ('GRN-AUTO-' || printf('%06d', NEW.id), NEW.date, COALESCE(NEW.vendor_name, 'General Supplier'), '',
+                            NEW.total, 0, NEW.total, 0, NEW.total, 'Unpaid', 'AUTO',
+                            'Auto GRN (stock entry)', NEW.date);
+                    INSERT INTO grn_items (grn_id, code, name, uom, qty, rate, total)
+                    VALUES ((SELECT id FROM grn_header WHERE grn_no = 'GRN-AUTO-' || printf('%06d', NEW.id)),
+                            NEW.code, NEW.name,
+                            COALESCE((SELECT uom FROM products WHERE code = NEW.code), 'pcs'),
+                            NEW.qty, NEW.purchase_price, NEW.total);
+                    UPDATE purchases SET grn_no = 'GRN-AUTO-' || printf('%06d', NEW.id)
+                     WHERE id = NEW.id;
+                END;
 
 -- ==== GUARD TRIGGERS (ported from kme.py's kme_install_amount_guards) ====
 -- Last line of defence: whatever screen or code path writes, an impossible
