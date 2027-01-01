@@ -176,7 +176,7 @@ void main() {
           'numberOfCameras': 1,
           'currentTorchState': 0,
           'handlesCropAndRotation': true,
-          'naturalDeviceOrientation': 'portraitUp',
+          'naturalDeviceOrientation': 'PORTRAIT_UP',
           'sensorOrientation': 90,
         };
       }
@@ -270,7 +270,14 @@ void main() {
         // negative animation assertion in widget tests.
         await t.pump(const Duration(milliseconds: 400));
         await t.pump();
-        await _settle(t, rounds: 2);
+        if (label == 'Opening/Stock') {
+          // Opening/Stock starts several sequential SQLite reads. Let the
+          // real operations finish and flush sqflite's synchronization timer
+          // before the widget is disposed.
+          await t.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 500)));
+          await t.pump(const Duration(seconds: 11));
+        }
+        await _settle(t, rounds: label == 'Opening/Stock' ? 10 : 2);
         expect(t.takeException(), isNull, reason: '${c.name}: $label tab threw');
       }
       await _disposeScreen(t);
