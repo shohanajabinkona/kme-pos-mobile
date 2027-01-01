@@ -210,12 +210,14 @@ class _CustomReportBuilderScreenState extends State<CustomReportBuilderScreen> {
           }),
         ),
         const SizedBox(height: 8),
-        Row(children: [
-          const Text('Columns (whitelist)', style: TextStyle(fontWeight: FontWeight.bold)),
-          const Spacer(),
-          TextButton(key: const Key('crb-all'), onPressed: () => setState(_all), child: const Text('All')),
-          TextButton(key: const Key('crb-none'), onPressed: () => setState(_sel.clear), child: const Text('None')),
-        ]),
+        Wrap(
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            const Text('Columns (whitelist)', style: TextStyle(fontWeight: FontWeight.bold)),
+            TextButton(key: const Key('crb-all'), onPressed: () => setState(_all), child: const Text('All')),
+            TextButton(key: const Key('crb-none'), onPressed: () => setState(_sel.clear), child: const Text('None')),
+          ],
+        ),
         for (final c in _d.cols)
           CheckboxListTile(
             key: Key('crb-col-${c.key}'),
@@ -242,7 +244,17 @@ class _CustomReportBuilderScreenState extends State<CustomReportBuilderScreen> {
               style: TextStyle(fontSize: 12, fontStyle: FontStyle.italic)),
         ),
         const SizedBox(height: 10),
-        FilledButton(key: const Key('crb-preview'), onPressed: _preview, child: const Text('🔍 Preview Report (Print / PDF / Excel)')),
+        SizedBox(
+          width: double.infinity,
+          child: FilledButton(
+            key: const Key('crb-preview'),
+            onPressed: _preview,
+            child: const Padding(
+              padding: EdgeInsets.symmetric(vertical: 8),
+              child: Text('🔍 Preview Report (Print / PDF / Excel)', textAlign: TextAlign.center, softWrap: true),
+            ),
+          ),
+        ),
       ]),
     );
   }

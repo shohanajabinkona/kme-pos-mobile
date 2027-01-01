@@ -182,24 +182,30 @@ class _EodWizardScreenState extends State<EodWizardScreen> with SingleTickerProv
         child: Column(children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-            child: Row(children: [
-              Expanded(
-                child: TextField(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextField(
                   key: const Key('eod-date'), controller: _date, decoration: _dec('দিন (YYYY-MM-DD)'),
                   onSubmitted: (_) => _reload(),
                 ),
-              ),
-              const SizedBox(width: 8),
-              ChoiceChip(
-                key: const Key('eod-track-main'), label: const Text('Stock-Sell'), selected: _track == 'STOCK_SELL',
-                onSelected: (_) { _track = 'STOCK_SELL'; _reload(); },
-              ),
-              const SizedBox(width: 4),
-              ChoiceChip(
-                key: const Key('eod-track-ds'), label: const Text('Direct Sell'), selected: _track == 'DIRECT_SELL',
-                onSelected: (_) { _track = 'DIRECT_SELL'; _reload(); },
-              ),
-            ]),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 4,
+                  runSpacing: 4,
+                  children: [
+                    ChoiceChip(
+                      key: const Key('eod-track-main'), label: const Text('Stock-Sell'), selected: _track == 'STOCK_SELL',
+                      onSelected: (_) { _track = 'STOCK_SELL'; _reload(); },
+                    ),
+                    ChoiceChip(
+                      key: const Key('eod-track-ds'), label: const Text('Direct Sell'), selected: _track == 'DIRECT_SELL',
+                      onSelected: (_) { _track = 'DIRECT_SELL'; _reload(); },
+                    ),
+                  ],
+                ),
+              ],
+            ),
           ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
@@ -223,21 +229,31 @@ class _EodWizardScreenState extends State<EodWizardScreen> with SingleTickerProv
   }
 
   Widget _step1(bool closed, double tot) => ListView(padding: const EdgeInsets.all(12), children: [
-        Row(children: [
-          Expanded(child: Text('আজকের খরচ: ${_f(tot)}', style: const TextStyle(fontWeight: FontWeight.bold))),
-          OutlinedButton(
-            key: const Key('eod-noexp'),
-            onPressed: closed ? null : () async {
-              setState(() {
-                _noExp = true;
-                for (final p in _presets) { _ck[p.id] = false; _amt[p.id]!.text = ''; }
-              });
-              await _draft();
-            },
-            child: const Text('✅ আজ কোনো খরচ নেই'),
-          ),
-          IconButton(key: const Key('eod-presets'), tooltip: 'প্রিসেট ম্যানেজ', icon: const Icon(Icons.settings), onPressed: closed ? null : _managePresets),
-        ]),
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('আজকের খরচ: ${_f(tot)}', style: const TextStyle(fontWeight: FontWeight.bold)),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                OutlinedButton(
+                  key: const Key('eod-noexp'),
+                  onPressed: closed ? null : () async {
+                    setState(() {
+                      _noExp = true;
+                      for (final p in _presets) { _ck[p.id] = false; _amt[p.id]!.text = ''; }
+                    });
+                    await _draft();
+                  },
+                  child: const Text('✅ আজ কোনো খরচ নেই'),
+                ),
+                IconButton(key: const Key('eod-presets'), tooltip: 'প্রিসেট ম্যানেজ', icon: const Icon(Icons.settings), onPressed: closed ? null : _managePresets),
+              ],
+            ),
+          ],
+        ),
         if (_noExp) const Padding(padding: EdgeInsets.only(top: 6), child: Text('"কোনো খরচ নেই" চিহ্নিত', style: TextStyle(color: Color(0xFF006600)))),
         const SizedBox(height: 6),
         for (final p in _presets)
@@ -313,29 +329,41 @@ class _EodWizardScreenState extends State<EodWizardScreen> with SingleTickerProv
         for (final e in _sys.entries)
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
-            child: Row(children: [
-              SizedBox(width: 70, child: Text(e.key, style: const TextStyle(fontWeight: FontWeight.bold))),
-              Expanded(child: Text('In ${_f(e.value.inn)}\nOut ${_f(e.value.out)}', style: const TextStyle(fontSize: 12))),
-              Text('Net ${_f(e.value.net)}', key: Key('eod-net-${e.key}'), style: const TextStyle(fontWeight: FontWeight.bold)),
-              const SizedBox(width: 8),
-              SizedBox(
-                width: 110,
-                child: TextField(
-                  key: Key('eod-act-${e.key}'), controller: _act[e.key], enabled: !closed,
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true, signed: true),
-                  decoration: _dec('আসল'), onChanged: (_) { setState(() {}); _draft(); },
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  children: [
+                    SizedBox(width: 70, child: Text(e.key, style: const TextStyle(fontWeight: FontWeight.bold))),
+                    Text('In ${_f(e.value.inn)}\nOut ${_f(e.value.out)}', style: const TextStyle(fontSize: 12)),
+                    Text('Net ${_f(e.value.net)}', key: Key('eod-net-${e.key}'), style: const TextStyle(fontWeight: FontWeight.bold)),
+                  ],
                 ),
-              ),
-            ]),
+                const SizedBox(height: 4),
+                SizedBox(
+                  width: 110,
+                  child: TextField(
+                    key: Key('eod-act-${e.key}'), controller: _act[e.key], enabled: !closed,
+                    keyboardType: const TextInputType.numberWithOptions(decimal: true, signed: true),
+                    decoration: _dec('আসল'), onChanged: (_) { setState(() {}); _draft(); },
+                  ),
+                ),
+              ],
+            ),
           ),
       ]);
 
   Widget _step3() => ListView(padding: const EdgeInsets.all(12), children: [
-        Row(children: [
-          SizedBox(width: 110, child: TextField(key: const Key('eod-thr'), controller: _thr, decoration: _dec('Threshold'), keyboardType: TextInputType.number)),
-          const SizedBox(width: 8),
-          Expanded(child: SwitchListTile(dense: true, title: const Text('Auto-post'), value: _auto, onChanged: (v) => setState(() => _auto = v))),
-        ]),
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            SizedBox(width: 110, child: TextField(key: const Key('eod-thr'), controller: _thr, decoration: _dec('Threshold'), keyboardType: TextInputType.number)),
+            const SizedBox(height: 4),
+            SwitchListTile(dense: true, title: const Text('Auto-post'), value: _auto, onChanged: (v) => setState(() => _auto = v)),
+          ],
+        ),
         const SizedBox(height: 6),
         FilledButton(key: const Key('eod-run'), onPressed: _run, child: const Text('🔍 চেক ও অটো-ফিক্স চালান')),
         const SizedBox(height: 8),
