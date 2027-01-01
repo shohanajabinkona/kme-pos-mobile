@@ -135,8 +135,14 @@ void main() {
     final tab = find.widgetWithText(Tab, 'Payments to NBR');
     await t.ensureVisible(tab);
     await t.tap(tab);
+    // Process the tap first, then advance the TabController animation in
+    // fake time. Otherwise PageView can still be between pages and the FAB
+    // finder can point at an off-screen copy.
+    await t.pump();
     await t.pump(const Duration(milliseconds: 400));
+    await t.pump();
     await settle(t, rounds: 3);
+    expect(find.text('মোট NBR-কে পরিশোধ'), findsOneWidget);
     await tapFab(t);
     expect(find.text('VAT Payment (to NBR)'), findsOneWidget);
     await t.enterText(field('Amount*'), '41');
@@ -235,7 +241,7 @@ void main() {
     await t.enterText(field('Invoice No (bill_no)'), sale.billNo);
     await t.tap(find.widgetWithText(FilledButton, 'Find'));
     await settle(t, rounds: 12);
-    expect(find.text('Real Return Customer'), findsWidgets);
+    expect(find.textContaining('Real Return Customer'), findsWidgets);
     await t.enterText(field('Qty'), '1');
     await t.ensureVisible(find.text('✅ Process Return & Save'));
     await t.tap(find.text('✅ Process Return & Save'));

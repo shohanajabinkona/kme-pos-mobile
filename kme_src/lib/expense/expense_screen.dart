@@ -58,6 +58,7 @@ class _ExpenseScreenState extends State<ExpenseScreen> {
               children: [
                 DropdownButtonFormField<String>(
                   initialValue: category,
+                  isExpanded: true,
                   decoration: const InputDecoration(labelText: 'খাত (Category)'),
                   items: _categories.map((c) => DropdownMenuItem(value: c, child: Text(c, overflow: TextOverflow.ellipsis))).toList(),
                   onChanged: (v) => setDialogState(() => category = v),
@@ -69,9 +70,10 @@ class _ExpenseScreenState extends State<ExpenseScreen> {
                 ),
                 DropdownButtonFormField<String>(
                   initialValue: method,
+                  isExpanded: true,
                   decoration: const InputDecoration(labelText: 'Payment method'),
                   items: const ['Cash', 'Bank', 'bKash', 'Nagad', 'Rocket', 'Card', 'Cheque']
-                      .map((m) => DropdownMenuItem(value: m, child: Text(m)))
+                      .map((m) => DropdownMenuItem(value: m, child: Text(m, overflow: TextOverflow.ellipsis)))
                       .toList(),
                   onChanged: (v) => setDialogState(() => method = v ?? 'Cash'),
                 ),
