@@ -1,7 +1,7 @@
 # KME POS Mobile — Handover / Closing Document
 
 Read this first. It lets a new developer or AI agent understand the whole project and continue it.
-Last updated: 2027-01-01. State: active parity branch; real-entry QA passed at code checkpoint `7c4f182` (run `53157665360`), but device/APK verification is not claimed and the licensed APK build still requires the `KME8_LICENSE_SECRET` repository secret. See `docs/PARITY_COMPARISON.md` for the binding owner policy and completed-work comparison log.
+Last updated: 2027-01-01. State: active parity branch; complete Flutter QA passed at code checkpoint `cee148b` (run `53184816291`), but device/APK verification is not claimed and the licensed APK build still requires the `KME8_LICENSE_SECRET` repository secret. See `docs/PARITY_COMPARISON.md` for the binding owner policy and completed-work comparison log.
 
 ## 1. What this is
 Android (Flutter/Dart, Material 3) port of the desktop **KME POS** (`kme_pos_2026_FINAL_v7_68.py`, Python/Tkinter/SQLite). Data is a **local SQLite database on the phone** (works offline). Owner: Shojib (Bangla/Banglish speaker; UI text is Bangla + English). Rule from the owner: desktop v7.68 is the baseline for logic, formulas, and calculations; correct APK-only logic and options are retained, and **no form, sub-form, window, module, or option may be removed**. See `docs/PARITY_COMPARISON.md` for differences and verification.
@@ -70,6 +70,8 @@ Test patterns that avoid hangs: use `sqflite_common_ffi` with `DatabaseHelper.te
 
 `kme_src/test/real_entry_service_screens_test.dart` extends this rule to the remaining Inventory edit, AMC contract/payment/visit, Repair intake/detail/stock-part, Accounting journal/opening/stock-take, and Billing manual-scanner windows. These tests enter through the real widgets and read the resulting SQLite rows; only the scanner platform contract is mocked, not the manual-entry or save logic.
 
+The focused Direct Sell coverage in `ds_money_test.dart`, `ds_purchase_test.dart`, `ds_recon_test.dart`, and `ds_recon_screen_test.dart` additionally exercises stale collection/return writes, duplicate reconciliation refusal, return-line identity, proposal snapshots, and real reconciliation-screen GRN/GL read-back. `store_credit_isolation_test.dart` is a focused probe for the separate phone/store-credit follow-on, not a claim that the whole follow-on or desktop parity is complete.
+
 ## 7. Cloud sync
 `lib/sync/sync_engine.dart` ports the desktop `kme_cloud_sync.py` wire protocol (server: `KME_Cloud_Server`, Flask, `/api/device/register`, `/api/sync/push`, `/api/sync/pull`, `/api/status`).
 - SQLite triggers (`_sync_trg_*`) queue each insert/update/delete into `_sync_outbox`; a 10 s timer (app open) pushes, then pulls other counters' changes (`_sync_state.pulled_seq`).
@@ -82,7 +84,7 @@ Test patterns that avoid hangs: use `sqflite_common_ffi` with `DatabaseHelper.te
 Camera barcode scanning · WiFi/Bluetooth printers (A4/80mm/58mm) · WhatsApp share · PDF save/share on device · live cloud sync · very old Android versions.
 
 ## 9. Open / next work
-- Focused Direct Sell isolation and store-credit probes/tests.
+- Focused Direct Sell entry/snapshot probes and real-widget SQLite read-back were added in `ds_money_test.dart`, `ds_purchase_test.dart`, `ds_recon_test.dart`, and `ds_recon_screen_test.dart`; complete QA passed at `cee148b` (run `53184816291`). The separate store-credit isolation follow-on is not claimed complete. Desktop-source comparison is still required for the upper-bound backlog rule and empty-purchase semantics; physical-device and licensed-APK verification remain pending.
 - Completed: `daily_income`, `pnl`, and `item_profit` now use the v7.68 calculation paths, with fixtures in `kme_src/test/financial_reports_parity_test.dart` and comparison notes in `docs/PARITY_COMPARISON.md`. The three screen-backed catalog entries remain intentional, not missing reports.
 - Completed: the real-widget open/render audit for all registered screens, all 50 report destinations, detail navigation, and tabbed screens is in `kme_src/test/screen_audit_test.dart`; findings and device limits are recorded in `docs/SCREEN_AUDIT.md`.
 - Completed: the additional real-entry screen/SQLite coverage listed in section 6 passed with the complete QA suite at code checkpoint `7c4f182` (run `53157665360`). Inventory edits now update existing product rows instead of deleting/reinserting them, preserving metadata and sales history.
