@@ -30,6 +30,7 @@ import 'package:kme_pos_mobile/home/app_menu.dart';
 import 'package:kme_pos_mobile/home/home_shell.dart';
 import 'package:kme_pos_mobile/inventory/inventory_screen.dart';
 import 'package:kme_pos_mobile/license/license_screen.dart';
+import 'package:kme_pos_mobile/main.dart' as app;
 import 'package:kme_pos_mobile/printing/invoice_print_screen.dart';
 import 'package:kme_pos_mobile/purchase/grn_import_screen.dart';
 import 'package:kme_pos_mobile/purchase/grn_payment_screen.dart';
@@ -43,6 +44,7 @@ import 'package:kme_pos_mobile/reports/report_table_screen.dart';
 import 'package:kme_pos_mobile/reports/reports_screen.dart';
 import 'package:kme_pos_mobile/service/service_screens.dart';
 import 'package:kme_pos_mobile/settings/settings_screen.dart';
+import 'package:kme_pos_mobile/sync/sync_engine.dart';
 import 'package:kme_pos_mobile/staff/staff_screens.dart';
 import 'package:kme_pos_mobile/tools/tools_screens.dart';
 import 'package:kme_pos_mobile/vat/vat_screen.dart';
@@ -158,6 +160,7 @@ void main() {
   });
 
   tearDownAll(() async {
+    CloudSyncEngine.instance.stop();
     await (await DatabaseHelper.instance.database).close();
   });
 
@@ -188,6 +191,18 @@ void main() {
         (call) async => null,
       );
     }
+  });
+
+  testWidgets('screen audit: application startup gate', (t) async {
+    t.view.physicalSize = const Size(1000, 2400);
+    t.view.devicePixelRatio = 2;
+    addTearDown(t.view.reset);
+    await t.pumpWidget(const app.KmePosApp());
+    await _settle(t);
+    expect(find.byType(LicenseScreen), findsOneWidget, reason: 'an unlicensed fresh database should open LicenseScreen');
+    expect(t.takeException(), isNull, reason: 'application startup gate threw');
+    CloudSyncEngine.instance.stop();
+    await _disposeScreen(t);
   });
 
   test('screen audit inventory covers every menu page and screen-backed report', () {

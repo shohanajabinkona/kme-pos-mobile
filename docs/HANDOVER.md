@@ -82,6 +82,7 @@ Camera barcode scanning · WiFi/Bluetooth printers (A4/80mm/58mm) · WhatsApp sh
 ## 9. Open / next work
 - Focused Direct Sell isolation and store-credit probes/tests.
 - Completed: `daily_income`, `pnl`, and `item_profit` now use the v7.68 calculation paths, with fixtures in `kme_src/test/financial_reports_parity_test.dart` and comparison notes in `docs/PARITY_COMPARISON.md`. The three screen-backed catalog entries remain intentional, not missing reports.
+- Completed: the real-widget open/render audit for all registered screens, all 50 report destinations, detail navigation, and tabbed screens is in `kme_src/test/screen_audit_test.dart`; findings and device limits are recorded in `docs/SCREEN_AUDIT.md`.
 - Real-device fixes and background sync (WorkManager) remain separate from logic parity.
 - `docs/GAP_LIST_desktop_vs_mobile.md` is historical; use `docs/PARITY_COMPARISON.md` for current decisions and do not treat old missing-feature claims as permission to remove APK options.
 
