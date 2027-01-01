@@ -240,14 +240,14 @@ void main() {
     t.view.devicePixelRatio = 1;
     addTearDown(t.view.reset);
     final p = (await t.runAsync(() => ProductRepository().list(query: 'DSM-1')))!.first;
-    await t.runAsync(() => SaleRepository().checkout(cart: [CartLine(p, 3)], customerName: 'Salam', customerPhone: '01933333333',
-        discount: 0, paidAmount: 0, paymentMethod: 'Cash', createdBy: 'qa', directSell: true));
+    final collectionSale = (await t.runAsync(() => SaleRepository().checkout(cart: [CartLine(p, 3)], customerName: 'Salam', customerPhone: '01933333333',
+        discount: 0, paidAmount: 0, paymentMethod: 'Cash', createdBy: 'qa', directSell: true)))!;
     print('STEP seeded');
     await t.pumpWidget(const MaterialApp(home: DsCollectionScreen()));
     await settle(t);
     print('STEP built');
     expect(find.textContaining('Salam'), findsWidgets);
-    await t.tap(find.byWidgetPredicate((w) => w.key != null && '${w.key}'.contains('dsc-bill-')).first);
+    await t.tap(find.byKey(Key('dsc-bill-${collectionSale.billNo}')));
     await settle(t);
     print('STEP picked');
     await t.tap(find.byKey(const Key('dsc-save')));

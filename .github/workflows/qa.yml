@@ -52,8 +52,10 @@ jobs:
           {
             echo "## Flutter QA diagnostics"
             echo "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-            echo "### Analyzer"
-            tail -n 40 /tmp/analyze.txt 2>/dev/null || true
+            echo "### Analyzer errors"
+            grep -n -B 4 -A 12 -E '^\s+error|error •' /tmp/analyze.txt 2>/dev/null || true
+            echo "### Analyzer tail"
+            tail -n 80 /tmp/analyze.txt 2>/dev/null || true
             echo "### Tests"
             # Include early exceptions as well as the final summary; a plain
             # tail loses the account/EOD failures when the suite is verbose.
