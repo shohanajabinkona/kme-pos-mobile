@@ -97,11 +97,22 @@ class ProductRepository {
     return Product.fromRow(rows.first);
   }
 
-  /// Insert or fully replace a product row. `code` is the primary key,
-  /// same as the desktop app (kme.py's products.code TEXT PRIMARY KEY).
+  /// Insert a new product or update the existing row without replacing it.
+  /// `code` is the primary key, same as the desktop app. An UPDATE is
+  /// important here: REPLACE deletes and reinserts the row, which can erase
+  /// APK-only metadata and is refused when the product has sales history.
   Future<void> upsert(Product p) async {
     final db = await _db;
-    await db.insert('products', p.toRow(), conflictAlgorithm: ConflictAlgorithm.replace);
+    await db.transaction<void>((txn) async {
+      final existing = await txn.query('products', columns: ['code'], where: 'code = ?', whereArgs: [p.code], limit: 1);
+      final values = p.toRow();
+      if (existing.isEmpty) {
+        await txn.insert('products', values);
+      } else {
+        values.remove('code');
+        await txn.update('products', values, where: 'code = ?', whereArgs: [p.code]);
+      }
+    });
   }
 
   Future<void> delete(String code) async {
