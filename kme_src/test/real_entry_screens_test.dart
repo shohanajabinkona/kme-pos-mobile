@@ -135,12 +135,10 @@ void main() {
     final tab = find.widgetWithText(Tab, 'Payments to NBR');
     await t.ensureVisible(tab);
     await t.tap(tab);
-    // Process the tap first, then advance the TabController animation in
-    // fake time. Otherwise PageView can still be between pages and the FAB
-    // finder can point at an off-screen copy.
+    // Process the tap first, then let PageView finish its real animation
+    // before looking for the FAB or entering the form.
     await t.pump();
-    await t.pump(const Duration(milliseconds: 400));
-    await t.pump();
+    await t.pumpAndSettle(const Duration(milliseconds: 100));
     await settle(t, rounds: 3);
     expect(find.text('মোট NBR-কে পরিশোধ'), findsOneWidget);
     await tapFab(t);
