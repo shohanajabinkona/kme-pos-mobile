@@ -139,6 +139,24 @@ void main() {
     expect(await metaValue(db, 'backup_marker'), 'ZIP-SOURCE');
   });
 
+  test('restore refuses a symlink to the live database', () async {
+    final repository = BackupRepository(backupDirectory: p.join(temp.path, 'backups'));
+    final link = p.join(temp.path, 'picked-backup.db');
+    if (Platform.isWindows) {
+      // Symlink creation needs extra privileges on Windows CI.
+      return;
+    }
+    await File(link).createSymlink(DatabaseHelper.testPath);
+    await expectLater(
+      repository.restoreFromFile(link),
+      throwsA(isA<BackupException>().having(
+        (error) => error.message,
+        'message',
+        contains('Choose a backup, not the live database.'),
+      )),
+    );
+  });
+
   testWidgets('backup screen performs export and confirmed restore flow', (tester) async {
     tester.view.physicalSize = const Size(390 * 2, 844 * 2);
     tester.view.devicePixelRatio = 2;

@@ -250,6 +250,14 @@ class BackupRepository {
     }
   }
 
+  Future<String> _canonicalPath(String path) async {
+    try {
+      return await File(path).resolveSymbolicLinks();
+    } catch (_) {
+      return p.absolute(path);
+    }
+  }
+
   Future<String> _snapshotSourceFile(String source, String staging) async {
     await inspectDatabase(source);
     Database? db;
@@ -286,14 +294,19 @@ class BackupRepository {
       if (!await File(sourcePath).exists()) {
         throw const BackupException('Selected backup file was not found.');
       }
-      String source = sourcePath;
+      // A picked path may be a symlink. Resolve it so the live DB cannot be
+      // selected indirectly under another name.
+      final selectedPath = await _canonicalPath(sourcePath);
+      final selectedExists = await File(selectedPath).exists();
+      String source = selectedPath;
       if (lower.endsWith('.zip')) {
         final prepared = await _prepareZip(sourcePath);
         source = prepared;
         temporaryDirectory = p.dirname(prepared);
       }
       final livePath = await _helper.databasePath;
-      if (p.equals(p.absolute(source), p.absolute(livePath))) {
+      final canonicalLivePath = await _canonicalPath(livePath);
+      if (p.equals(p.absolute(source), p.absolute(canonicalLivePath))) {
         throw const BackupException('Choose a backup, not the live database.');
       }
       // Validate the selected input before touching the live database.

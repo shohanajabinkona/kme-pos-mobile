@@ -279,7 +279,7 @@ class _BackupScreenState extends State<BackupScreen> {
             ],
             const SizedBox(height: 16),
             const Text(
-              'Saved backups (tap a file to restore)',
+              'Restore Selected (tap a file to restore)',
               style: TextStyle(fontWeight: FontWeight.bold),
             ),
             const SizedBox(height: 8),
