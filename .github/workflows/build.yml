@@ -2,7 +2,10 @@ name: Build KME POS Mobile APK
 
 on:
   push:
-    branches: [ main ]
+    # The project is developed on the Arena branch (main is only the initial
+    # scaffold). Build that exact branch too so a requested release can be
+    # produced without merging or switching branches.
+    branches: [ main, arena/7d24b737-kme-pos-mobile ]
   workflow_dispatch: {}
 
 permissions:
