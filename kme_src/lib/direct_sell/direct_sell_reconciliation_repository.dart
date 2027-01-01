@@ -31,7 +31,8 @@ class DsPurchaseRow {
 /// kme.py's `ds_open_recon_window` builds before letting the user Post
 /// (source ~line 35897 onward). Mobile selects one calendar period at a
 /// time and includes older unreconciled activity through its upper bound;
-/// this backlog rule is retained pending the desktop-source comparison.
+/// this upper-bound carry-forward rule matches desktop `ds_proposal` and is
+/// covered by the real-SQLite backlog fixture.
 class DsReconProposal {
   final String periodType; // 'MONTH' | 'YEAR'
   final String periodKey; // 'YYYY-MM' or 'YYYY'
@@ -104,11 +105,11 @@ class DsReconciliation {
 /// together (`included_months`) and links purchase/GRN rows to the period
 /// (`purchase_json`). The mobile implementation keeps the isolated
 /// collection/return/expense/advance forms and per-channel `channel_json`,
-/// but posts one proposal at a time. Its upper date bound deliberately
-/// picks up older still-unreconciled activity as backlog; the exact desktop
-/// period-selection rule still needs a desktop-source comparison before it
-/// is labelled parity. Posting uses the same 1230 (Direct Sell Clearing)
-/// account and balanced-journal structure.
+/// but posts one proposal at a time. Its upper date bound picks up older
+/// still-unreconciled activity as backlog, matching desktop `ds_proposal`;
+/// the real-SQLite fixture covers that carry-forward rule. Empty purchase
+/// lists remain available for non-empty/manual proposals. Posting uses the
+/// same 1230 (Direct Sell Clearing) account and balanced-journal structure.
 class DirectSellReconciliationRepository {
   final GlRepository gl;
   DirectSellReconciliationRepository({GlRepository? gl}) : gl = gl ?? GlRepository();
@@ -118,12 +119,10 @@ class DirectSellReconciliationRepository {
   /// The unreconciled Direct Sell bills for one calendar month --
   /// `sale_mode='DIRECT_SELL' AND (ds_recon_period IS NULL OR ='')`,
   /// scoped by the bill's own date. `monthKey` is the plain `YYYY-MM`
-  /// the caller is asking about; this never returns null just because
-  /// that month was posted before -- a month can be posted more than
-  /// once as new Direct Sell bills keep coming in (each posting gets its
-  /// own distinct `period_key`, picked by `post()` below), so the only
-  /// reason to get null here is that every bill in the month has already
-  /// been swept into some earlier posting.
+  /// the caller is asking about. A previously posted month does not itself
+  /// suppress a proposal: new Direct Sell activity can be posted again under
+  /// a distinct `period_key`. Null means there is no unreconciled bill,
+  /// collection, return, expense or advance through the period's upper bound.
   Future<DsReconProposal?> buildProposal(String key, {String type = 'MONTH'}) async {
     final db = await _db;
     String end;
@@ -466,6 +465,12 @@ class DirectSellReconciliationRepository {
     double? finalSalesOverride,
     List<DsPurchaseRow> purchases = const [],
   }) async {
+    // Desktop blocks a proposal with no bills, collections, returns,
+    // expenses or advances. A non-empty proposal may still have no purchase
+    // rows when actual cost is entered manually.
+    final hasActivity = proposal.billIds.isNotEmpty || proposal.collIds.isNotEmpty ||
+        proposal.retIds.isNotEmpty || proposal.expIds.isNotEmpty || proposal.advIds.isNotEmpty;
+    if (!hasActivity) throw StateError('Empty Direct Sell proposal cannot be posted.');
     final bad = validatePurchases(purchases);
     if (bad != null) throw StateError(bad);
     final numericInputs = <double>[

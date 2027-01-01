@@ -99,4 +99,32 @@ void main() {
     check(err.isNotEmpty, 'posted collection cannot be deleted');
     expect(problems, isEmpty, reason: problems.join('; '));
   });
+
+  test('a completely empty proposal is refused without a posting', () async {
+    final db = await DatabaseHelper.instance.database;
+    final before = await db.query('direct_sell_reconciliations');
+    const empty = DsReconProposal(
+      periodKey: '2000-01',
+      billsCount: 0,
+      finalSales: 0,
+      dueOutstanding: 0,
+      billIds: const [],
+    );
+    var error = '';
+    try {
+      await DirectSellReconciliationRepository().post(
+        proposal: empty,
+        actualCost: 0,
+        adjExpense: 0,
+        adjDiscount: 0,
+        cashReceived: 0,
+        notes: 'empty',
+        createdBy: 'qa',
+      );
+    } catch (e) {
+      error = '$e';
+    }
+    expect(error, isNotEmpty);
+    expect(await db.query('direct_sell_reconciliations'), hasLength(before.length));
+  });
 }
