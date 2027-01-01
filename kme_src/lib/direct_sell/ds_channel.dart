@@ -1,4 +1,51 @@
+import 'dart:convert';
+
 import 'package:sqflite/sqflite.dart';
+
+/// Return the collected amount for each Direct Sell bill.
+///
+/// This is the desktop `ds_collection_map` rule, including two legacy cases:
+/// a collection without allocation JSON falls back to its `bill_no`, and a
+/// return's `due_adjust` reduces the original bill's live due. Collections and
+/// returns are intentionally read without a reconciliation-period filter:
+/// posting stamps activity, it does not undo the money already settled.
+Future<Map<String, double>> dsCollectedMap(DatabaseExecutor db) async {
+  double round4(double value) => double.parse(value.toStringAsFixed(4));
+  final out = <String, double>{};
+  for (final r in await db.rawQuery(
+      "SELECT COALESCE(bill_no,'') b, COALESCE(amount,0) a, COALESCE(allocated_json,'') j FROM direct_sell_collections")) {
+    List<dynamic> allocations = [];
+    try {
+      final decoded = jsonDecode('${r['j']}'.isEmpty ? '[]' : '${r['j']}');
+      if (decoded is List) allocations = decoded;
+    } catch (_) {
+      // A malformed legacy JSON row uses the same bill_no fallback as desktop.
+    }
+    if (allocations.isNotEmpty) {
+      for (final entry in allocations) {
+        if (entry is! Map) continue;
+        final bill = '${entry['bill_no'] ?? ''}'.trim();
+        if (bill.isEmpty) continue;
+        final amount = (entry['amount'] as num?)?.toDouble() ?? 0;
+        out[bill] = round4((out[bill] ?? 0) + amount);
+      }
+    } else {
+      final bill = '${r['b']}'.trim();
+      if (bill.isNotEmpty) {
+        final amount = (r['a'] as num?)?.toDouble() ?? 0;
+        out[bill] = round4((out[bill] ?? 0) + amount);
+      }
+    }
+  }
+  for (final r in await db.rawQuery(
+      'SELECT original_bill_no, SUM(due_adjust) adj FROM direct_sell_returns GROUP BY 1')) {
+    final bill = '${r['original_bill_no'] ?? ''}'.trim();
+    if (bill.isEmpty) continue;
+    final adjustment = (r['adj'] as num?)?.toDouble() ?? 0;
+    if (adjustment != 0) out[bill] = round4((out[bill] ?? 0) + adjustment);
+  }
+  return out;
+}
 
 /// Port of kme.py `ds_norm_channel`, `ds_split_method` and `ds_channel_split`
 /// (Direct Sell Channel Watch): money in/out per payment channel for the

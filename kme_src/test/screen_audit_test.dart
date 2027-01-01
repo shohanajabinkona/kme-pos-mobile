@@ -21,6 +21,7 @@ import 'package:kme_pos_mobile/common/kme_theme.dart';
 import 'package:kme_pos_mobile/db/database_helper.dart';
 import 'package:kme_pos_mobile/direct_sell/direct_sell_reconciliation_screen.dart';
 import 'package:kme_pos_mobile/direct_sell/ds_money_screens.dart';
+import 'package:kme_pos_mobile/direct_sell/ds_cancel_bill_screen.dart';
 import 'package:kme_pos_mobile/due/due_manager_screen.dart';
 import 'package:kme_pos_mobile/eod/eod_screen.dart';
 import 'package:kme_pos_mobile/excel_io/product_import_screen.dart';
@@ -73,6 +74,7 @@ final List<AuditScreenCase> _auditCases = <AuditScreenCase>[
   AuditScreenCase('ReturnScreen', () => const ReturnScreen()),
   AuditScreenCase('DirectSellReconciliationScreen', () => const DirectSellReconciliationScreen()),
   AuditScreenCase('DsCollectionScreen', () => const DsCollectionScreen()),
+  AuditScreenCase('DsCancelBillScreen', () => const DsCancelBillScreen()),
   AuditScreenCase('DsAdvanceScreen', () => const DsAdvanceScreen()),
   AuditScreenCase('DsExpenseScreen', () => const DsExpenseScreen()),
   AuditScreenCase('DsReturnScreen', () => const DsReturnScreen()),

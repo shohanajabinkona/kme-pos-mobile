@@ -141,14 +141,9 @@ class DirectSellReconciliationRepository {
         "FROM sales WHERE sale_mode='DIRECT_SELL' AND COALESCE(ds_recon_period,'')='' AND COALESCE(status,'Completed')!='Cancelled' "
         "AND substr(date,1,10) <= ? ORDER BY date, id",
         [end]);
-    final cm = <String, double>{};
-    for (final r in await db.rawQuery("SELECT COALESCE(allocated_json,'[]') j FROM direct_sell_collections")) {
-      try {
-        for (final a in (jsonDecode('${r['j']}') as List)) {
-          cm['${a['bill_no']}'] = (cm['${a['bill_no']}'] ?? 0) + ((a['amount'] as num?)?.toDouble() ?? 0);
-        }
-      } catch (_) {}
-    }
+    // Use the desktop collection map, including legacy bill_no fallback and
+    // return due_adjust, so proposal due and the money forms agree.
+    final cm = await dsCollectedMap(db);
     final coll = await db.rawQuery(
         "SELECT id, COALESCE(amount,0) a, COALESCE(advance_part,0) ap FROM direct_sell_collections WHERE COALESCE(ds_recon_period,'')='' AND substr(date,1,10) <= ?", [end]);
     final rets = await db.rawQuery(

@@ -67,8 +67,14 @@ class _DsCollectionScreenState extends State<DsCollectionScreen> {
 
   Future<void> _fill() async {
     final live = _picked.fold<double>(0, (s, b) => s + b.live);
-    if (_mode != 'partial') _amt.text = live == 0 ? '' : _f(live);
-    final ph = _picked.isEmpty ? '' : _picked.first.phone;
+    // FIFO auto leaves the amount for the cashier; selecting/searching must
+    // not silently replace it with the live-due total.
+    if (_mode != 'partial' && _mode != 'fifo') _amt.text = live == 0 ? '' : _f(live);
+    final ph = _picked.isNotEmpty
+        ? _picked.first.phone
+        : _mode == 'fifo' && _bills.isNotEmpty
+            ? _bills.first.phone
+            : '';
     final a = ph.isEmpty ? 0.0 : await _repo.advanceOpenFor(ph);
     if (mounted) setState(() { _advOpen = a; if (a <= 0.004) _adv = false; });
   }
@@ -77,12 +83,13 @@ class _DsCollectionScreenState extends State<DsCollectionScreen> {
     try {
       final r = await _repo.saveCollection(
         bills: _picked,
-        mode: _mode == 'full' ? 'full' : 'selected',
+        mode: _mode,
         amount: double.tryParse(_amt.text.trim()) ?? 0,
         channel: _channel,
         date: _date.text.trim(),
         note: _note.text.trim(),
         useAdvance: _adv,
+        query: _q.text,
       );
       _amt.clear(); _note.clear(); _sel.clear();
       if (mounted) _msg(context, 'Direct Sell কালেকশন সংরক্ষিত (isolated)। Receipt: $r');
@@ -120,9 +127,18 @@ class _DsCollectionScreenState extends State<DsCollectionScreen> {
               ]),
               const SizedBox(height: 8),
               Wrap(spacing: 4, children: [
-                for (final m in const [['full', 'নির্বাচিতের পুরো বাকি'], ['partial', 'আংশিক'], ['selected', 'ভাগ করে (ক্রমানুসারে)']])
+                for (final m in const [
+                  ['full', 'নির্বাচিতের পুরো বাকি'],
+                  ['partial', 'আংশিক'],
+                  ['selected', 'ভাগ করে (ক্রমানুসারে)'],
+                  ['fifo', 'FIFO auto (সার্চের ক্লায়েন্ট)'],
+                ])
                   ChoiceChip(key: Key('dsc-mode-${m[0]}'), label: Text(m[1]), selected: _mode == m[0], onSelected: (_) { setState(() => _mode = m[0]); _fill(); }),
               ]),
+              if (_mode == 'fifo' && _sel.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.only(top: 4),
+                  child: Align(alignment: Alignment.centerLeft, child: Text('FIFO auto: নাম/মোবাইল/বিল সার্চ করুন; oldest open invoice আগে allocated হবে।', style: TextStyle(fontSize: 11)))),
               const SizedBox(height: 8),
               Row(children: [
                 Expanded(child: TextField(key: const Key('dsc-amount'), controller: _amt, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: _dec('পরিমাণ (BDT)'))),
@@ -221,6 +237,75 @@ class _DsAdvanceScreenState extends State<DsAdvanceScreen> {
     }
   }
 
+  Future<void> _apply(DsAdvanceRow r) async {
+    if (r.recon.isNotEmpty || r.open <= 0.004) {
+      _msg(context, 'এই অগ্রিম আগেই বসানো/পোস্টেড।');
+      return;
+    }
+    final bills = (await _repo.openBills(q: r.phone))
+        .where((b) => b.phone == r.phone)
+        .toList();
+    if (!mounted) return;
+    if (bills.isEmpty) {
+      _msg(context, 'এই ক্লায়েন্টের বাকি-সহ কোনো Direct Sell বিল নেই।');
+      return;
+    }
+    final amount = TextEditingController(text: r.open.toStringAsFixed(2));
+    var billNo = bills.first.billNo;
+    final receipt = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: Text('অগ্রিম → বিলে বসান\n${r.name} ${r.phone}'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              DropdownButtonFormField<String>(
+                key: const Key('dsa-apply-bill'),
+                value: billNo,
+                isExpanded: true,
+                decoration: _dec('বিল'),
+                items: [for (final b in bills) DropdownMenuItem(value: b.billNo, child: Text('${b.billNo} (live ${_f(b.live)})'))],
+                onChanged: (v) => setDialogState(() => billNo = v ?? billNo),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                key: const Key('dsa-apply-amount'),
+                controller: amount,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                decoration: _dec('পরিমাণ (BDT)'),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('Cancel')),
+            FilledButton(
+              key: const Key('dsa-apply-save'),
+              onPressed: () async {
+                try {
+                  final result = await _repo.applyAdvance(
+                    advanceId: r.id,
+                    billNo: billNo,
+                    amount: double.tryParse(amount.text.trim()) ?? 0,
+                  );
+                  Navigator.pop(dialogContext, result);
+                } catch (e) {
+                  ScaffoldMessenger.of(dialogContext).showSnackBar(SnackBar(content: Text('$e')));
+                }
+              },
+              child: const Text('Apply'),
+            ),
+          ],
+        ),
+      ),
+    );
+    amount.dispose();
+    if (receipt != null && mounted) {
+      _msg(context, 'অগ্রিম $receipt বিলে বসানো হয়েছে।');
+      await _load();
+    }
+  }
+
   Future<void> _del(DsAdvanceRow r) async {
     try {
       await _repo.deleteAdvance(r.id);
@@ -267,6 +352,7 @@ class _DsAdvanceScreenState extends State<DsAdvanceScreen> {
               subtitle: Text('${r.date}  ${r.channel}  ${r.status}  ব্যবহৃত ${_f(r.applied)}  ${r.recon.isEmpty ? 'অমীমাংসিত' : r.recon}'),
               trailing: Row(mainAxisSize: MainAxisSize.min, children: [
                 Text(_f(r.amount), style: const TextStyle(fontWeight: FontWeight.bold)),
+                IconButton(key: Key('dsa-apply-${r.id}'), tooltip: 'Apply to Bill', icon: const Icon(Icons.arrow_forward), onPressed: () => _apply(r)),
                 IconButton(key: Key('dsa-del-${r.id}'), icon: const Icon(Icons.delete_outline), onPressed: () => _del(r)),
               ]),
             ),

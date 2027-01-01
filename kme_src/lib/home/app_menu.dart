@@ -6,6 +6,7 @@ import '../amc/amc_screen.dart';
 import '../billing/return_screen.dart';
 import '../common/kme_theme.dart';
 import '../direct_sell/ds_money_screens.dart';
+import '../direct_sell/ds_cancel_bill_screen.dart';
 import '../inventory/inventory_screen.dart';
 import '../purchase/grn_screen.dart';
 import '../repair/repair_screen.dart';
@@ -52,6 +53,7 @@ String? permOf(MenuEntry e) {
   if (l.contains('New Purchase') || l.contains('GRN')) return 'vendor_grn';
   if (l.contains('Cash & Bank Ledger')) return 'accounts_ledger';
   if (l.contains('Sales Return')) return 'sales_return';
+  if (l.contains('Cancel Bill')) return 'direct_sell';
   if (l.contains('Repair') || l.contains('AMC') || l.contains('Warranty Management')) return 'repair_service';
   if (l.contains('(isolated)') || l.contains('Advance / Proforma')) return 'direct_sell';
   return null;
@@ -202,6 +204,7 @@ final List<AppMenu> appMenus = [
   ]),
   AppMenu('Direct Sell', [
     const MenuEntry('🧾 Bills Report (isolated)', report: 'ds_bills'),
+    MenuEntry('🚫 Cancel Bill 🔒', page: () => const DsCancelBillScreen()),
     const MenuEntry('📡 Channel Watch', report: 'ds_channel'),
     MenuEntry('💰 Due Collection (isolated)', page: () => const DsCollectionScreen()),
     MenuEntry('↩ Sales Return / Refund (isolated)', page: () => const DsReturnScreen()),
