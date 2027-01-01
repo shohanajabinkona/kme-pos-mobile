@@ -488,7 +488,7 @@ class SaleRepository {
         final payLines = <GlLineInput>[
           if (settlement.bill1 > 0.004)
             GlLineInput(accountCode: GlRepository.payAcct(paymentMethod), debit: settlement.bill1, memo: 'Payment - $paymentMethod'),
-          if (settlement.bill2 > 0.004)
+          if (settlement.bill2 > 0.004 && paymentMethod2 != null)
             GlLineInput(accountCode: GlRepository.payAcct(paymentMethod2), debit: settlement.bill2, memo: 'Payment - $paymentMethod2'),
           if (settlement.storeCreditUsed > 0.004)
             GlLineInput(accountCode: '1220', debit: settlement.storeCreditUsed, memo: 'Store credit redeemed'),
@@ -519,7 +519,7 @@ class SaleRepository {
           final dueGlLines = <GlLineInput>[
             if (settlement.due1 > 0.004)
               GlLineInput(accountCode: GlRepository.payAcct(paymentMethod), debit: settlement.due1, memo: 'Due collected - $paymentMethod'),
-            if (settlement.due2 > 0.004)
+            if (settlement.due2 > 0.004 && paymentMethod2 != null)
               GlLineInput(accountCode: GlRepository.payAcct(paymentMethod2), debit: settlement.due2, memo: 'Due collected - $paymentMethod2'),
             GlLineInput(accountCode: '1210', credit: settlement.appliedDue, memo: 'Customer due cleared'),
           ];

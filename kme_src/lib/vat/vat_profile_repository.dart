@@ -182,9 +182,18 @@ class VatProfileRepository {
       'ORDER BY effective_from DESC LIMIT 1',
       [day, day],
     );
-    if (rows.isNotEmpty) return (rows.first['rate_pct'] as num?)?.toDouble() ?? 15;
-    // Desktop kme_vat_rate falls back to 15% when no effective row exists.
-    return 15;
+    var rate = rows.isNotEmpty ? (rows.first['rate_pct'] as num?)?.toDouble() ?? 0.0 : 0.0;
+    if (rows.isEmpty) {
+      // kme_vat_rate falls back to the latest active row even when it is
+      // effective in the future; kme_input_rate then uses 15 for a zero rate.
+      final fallback = await db.rawQuery(
+        "SELECT rate_pct FROM kme_vat_rates "
+        "WHERE category='Imports (CIF stage)' AND COALESCE(kind,'VAT')='VAT' AND COALESCE(is_active,1)=1 "
+        'ORDER BY effective_from DESC LIMIT 1',
+      );
+      if (fallback.isNotEmpty) rate = (fallback.first['rate_pct'] as num?)?.toDouble() ?? 0.0;
+    }
+    return rate == 0 ? 15.0 : rate;
   }
 
   /// Decides this bill's (vat_mode, rate_pct) from the shop's standing

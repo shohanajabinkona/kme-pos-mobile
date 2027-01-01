@@ -235,6 +235,11 @@ class _BillingScreenState extends State<BillingScreen> {
       // for a single-tender bill.
       final paid = _splitTender ? (double.tryParse(_paidCtl.text) ?? 0) : (double.tryParse(_paidCtl.text) ?? _total);
       final scRequested = (!_directSell && _useStoreCredit) ? (double.tryParse(_scUseCtl.text) ?? 0) : 0.0;
+      final tenderText = _tenderCtl.text.trim();
+      final tendered = tenderText.isEmpty ? null : double.tryParse(tenderText);
+      if (tenderText.isNotEmpty && tendered == null) {
+        throw ArgumentError('Invalid tendered cash amount');
+      }
       final result = await _saleRepo.checkout(
         cart: _cart,
         customerName: _nameCtl.text,
@@ -251,7 +256,7 @@ class _BillingScreenState extends State<BillingScreen> {
         memberPlan: _directSell ? '' : _appliedMemberPlan,
         directSell: _directSell,
         selectedDues: _directSell ? const [] : _selectedDues,
-        tenderedAmount: _tenderCtl.text.trim().isEmpty ? null : double.tryParse(_tenderCtl.text),
+        tenderedAmount: tendered,
       );
       if (!mounted) return;
       await showDialog<void>(
@@ -359,21 +364,23 @@ class _BillingScreenState extends State<BillingScreen> {
                     style: const TextStyle(fontSize: 11),
                   ),
                   value: _directSell,
-                  onChanged: (v) => setState(() {
-                    _directSell = v;
-                    if (v) {
-                      _useStoreCredit = false;
-                      _appliedMemberId = 0;
-                      _appliedMemberPlan = '';
-                      _foundMember = null;
-                      _openDues = const [];
-                      _selectedDueBills.clear();
-                      _dueLookupKey = '';
-                    } else {
-                      _dueLookupKey = '';
-                      _refreshDue();
-                    }
-                  }),
+                  onChanged: (v) {
+                    setState(() {
+                      _directSell = v;
+                      if (v) {
+                        _useStoreCredit = false;
+                        _appliedMemberId = 0;
+                        _appliedMemberPlan = '';
+                        _foundMember = null;
+                        _openDues = const [];
+                        _selectedDueBills.clear();
+                        _dueLookupKey = '';
+                      } else {
+                        _dueLookupKey = '';
+                      }
+                    });
+                    if (!v) _refreshDue();
+                  },
                 ),
                 Row(
                   children: [

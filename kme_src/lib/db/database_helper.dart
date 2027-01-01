@@ -78,10 +78,22 @@ class DatabaseHelper {
         await DemoStockRepository.seedInto(db); // desktop-style starter stock (Clear Demo removes it)
       },
       onUpgrade: (db, oldVersion, newVersion) async {
-        if (oldVersion < 2) await _repairDesktopObjects(db);
+        if (oldVersion < 2) {
+          await _repairDesktopObjects(db);
+          await db.insert(
+            'meta',
+            {'key': 'input_vat_rate', 'value': '0'},
+            conflictAlgorithm: ConflictAlgorithm.ignore,
+          );
+        }
       },
     );
-    await kmeReconcileAllClientDues(db);
+    try {
+      await db.transaction((txn) => kmeReconcileAllClientDues(txn));
+    } catch (_) {
+      // Desktop startup reconciliation is best-effort. A malformed legacy
+      // client must not prevent the rest of the mobile database opening.
+    }
     return db;
   }
 
