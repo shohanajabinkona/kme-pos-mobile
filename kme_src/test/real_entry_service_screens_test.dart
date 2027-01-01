@@ -98,6 +98,10 @@ void main() {
     });
 
     await pumpScreen(t, const InventoryScreen());
+    final search = find.byType(TextField);
+    expect(search, findsOneWidget);
+    await t.enterText(search, 'RE-INV-EDIT');
+    await settle(t, rounds: 5);
     final item = find.textContaining('Real Inventory Edit Item');
     expect(item, findsOneWidget);
     await t.tap(item);
