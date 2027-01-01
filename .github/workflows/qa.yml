@@ -34,4 +34,22 @@ jobs:
         run: flutter analyze --no-fatal-infos --no-fatal-warnings 2>&1 | tee /tmp/analyze.txt; ! grep -E "^\s+error" /tmp/analyze.txt
       - name: Real-entry form tests
         working-directory: kme_pos_mobile
-        run: timeout 840 flutter test --reporter expanded --timeout 60s
+        run: |
+          set -o pipefail
+          timeout 840 flutter test --reporter expanded --timeout 60s 2>&1 | tee /tmp/kme-test.log
+      # The sandbox cannot download GitHub's log blobs. Keep a temporary
+      # diagnostic comment on this source PR so failed CI output is readable.
+      - name: Publish failure diagnostics
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "## Flutter QA diagnostics"
+            echo "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo "### Analyzer"
+            tail -n 250 /tmp/analyze.txt 2>/dev/null || true
+            echo "### Tests"
+            tail -n 350 /tmp/kme-test.log 2>/dev/null || true
+          } > /tmp/kme-diagnostics.md
+          gh pr comment 1 --repo shohanajabinkona/kme-pos-mobile --body-file /tmp/kme-diagnostics.md
