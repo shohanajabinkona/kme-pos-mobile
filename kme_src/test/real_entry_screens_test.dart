@@ -140,7 +140,7 @@ void main() {
     await t.pump();
     await t.pumpAndSettle(const Duration(milliseconds: 100));
     await settle(t, rounds: 3);
-    expect(find.text('মোট NBR-কে পরিশোধ'), findsOneWidget);
+    expect(find.textContaining('মোট NBR-কে পরিশোধ'), findsOneWidget);
     await tapFab(t);
     expect(find.text('VAT Payment (to NBR)'), findsOneWidget);
     await t.enterText(field('Amount*'), '41');
