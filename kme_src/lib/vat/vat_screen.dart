@@ -15,6 +15,12 @@ class _VatScreenState extends State<VatScreen> with SingleTickerProviderStateMix
   final _repo = VatRepository();
 
   @override
+  void dispose() {
+    _tabs.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(

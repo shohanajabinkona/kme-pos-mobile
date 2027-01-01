@@ -15,6 +15,12 @@ class _AccountingScreenState extends State<AccountingScreen> with SingleTickerPr
   final _repo = GlRepository();
 
   @override
+  void dispose() {
+    _tabs.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(

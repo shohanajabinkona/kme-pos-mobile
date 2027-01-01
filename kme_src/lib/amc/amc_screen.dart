@@ -23,6 +23,12 @@ class _AmcScreenState extends State<AmcScreen> with SingleTickerProviderStateMix
   bool _loading = true;
 
   @override
+  void dispose() {
+    _tab.dispose();
+    super.dispose();
+  }
+
+  @override
   void initState() {
     super.initState();
     _refresh();

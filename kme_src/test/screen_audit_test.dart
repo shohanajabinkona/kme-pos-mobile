@@ -9,6 +9,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kme_pos_mobile/accounting/accounting_screen.dart';
 import 'package:kme_pos_mobile/accounts/accounts_screen.dart';
@@ -55,6 +56,10 @@ class AuditScreenCase {
   final Widget Function() build;
   const AuditScreenCase(this.name, this.build);
 }
+
+const _scannerMethod = MethodChannel('dev.steenbakker.mobile_scanner/scanner/method');
+const _scannerEvents = EventChannel('dev.steenbakker.mobile_scanner/scanner/event');
+const _scannerOrientationEvents = EventChannel('dev.steenbakker.mobile_scanner/scanner/deviceOrientation');
 
 final List<AuditScreenCase> _auditCases = <AuditScreenCase>[
   AuditScreenCase('HomeShell', () => const HomeShell()),
@@ -120,6 +125,11 @@ Future<void> _pumpScreen(WidgetTester t, Widget screen) async {
   await _settle(t);
 }
 
+Future<void> _disposeScreen(WidgetTester t) async {
+  await t.pumpWidget(const SizedBox.shrink());
+  await t.pump();
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   sqfliteFfiInit();
@@ -151,6 +161,35 @@ void main() {
     await (await DatabaseHelper.instance.database).close();
   });
 
+  setUp(() {
+    // mobile_scanner has no Android implementation in flutter test. Mock its
+    // platform contract so this audit renders the real ScanScreen UI without
+    // claiming to test a physical camera.
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(_scannerMethod, (call) async {
+      if (call.method == 'state') return 1; // authorized
+      if (call.method == 'start') {
+        return <String, Object?>{
+          'textureId': 1,
+          'cameraDirection': 1, // back camera
+          'size': <String, double>{'width': 100, 'height': 100},
+          'numberOfCameras': 1,
+          'currentTorchState': 0,
+          'handlesCropAndRotation': true,
+          'naturalDeviceOrientation': 'portraitUp',
+          'sensorOrientation': 90,
+        };
+      }
+      return null;
+    });
+    for (final channel in [_scannerEvents, _scannerOrientationEvents]) {
+      messenger.setMockMethodCallHandler(
+        MethodChannel(channel.name, channel.codec),
+        (call) async => null,
+      );
+    }
+  });
+
   test('screen audit inventory covers every menu page and screen-backed report', () {
     final auditedTypes = <Type>{for (final c in _auditCases) c.build().runtimeType};
     for (final m in appMenus) {
@@ -178,6 +217,7 @@ void main() {
       await _pumpScreen(t, c.build());
       expect(find.byType(Scaffold), findsWidgets, reason: '${c.name} should render a Scaffold');
       expect(t.takeException(), isNull, reason: '${c.name} threw during open/render');
+      await _disposeScreen(t);
     });
   }
 
@@ -189,6 +229,7 @@ void main() {
     await _settle(t);
     expect(find.textContaining('বর্তমান পাওনা'), findsOneWidget, reason: 'vendor detail should open');
     expect(t.takeException(), isNull, reason: 'vendor detail threw during navigation/render');
+    await _disposeScreen(t);
   });
 
   testWidgets('screen audit: repair detail navigation', (t) async {
@@ -199,6 +240,7 @@ void main() {
     await _settle(t);
     expect(find.textContaining('Fault:'), findsOneWidget, reason: 'repair detail should open');
     expect(t.takeException(), isNull, reason: 'repair detail threw during navigation/render');
+    await _disposeScreen(t);
   });
 
   final tabCases = <AuditScreenCase>[
@@ -223,9 +265,15 @@ void main() {
         expect(tab, findsOneWidget, reason: '${c.name}: missing tab $label');
         await t.ensureVisible(tab);
         await t.tap(tab);
-        await _settle(t, rounds: 3);
+        // Finish TabController's animation in fake time before using runAsync
+        // for real SQLite work; mixing the clocks during a tap causes a false
+        // negative animation assertion in widget tests.
+        await t.pump(const Duration(milliseconds: 400));
+        await t.pump();
+        await _settle(t, rounds: 2);
         expect(t.takeException(), isNull, reason: '${c.name}: $label tab threw');
       }
+      await _disposeScreen(t);
     });
   }
 }
