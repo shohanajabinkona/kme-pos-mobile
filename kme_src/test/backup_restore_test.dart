@@ -162,20 +162,37 @@ void main() {
     }
 
     await settle();
-    await tester.tap(find.text('Backup Now'));
+    await tester.ensureVisible(find.byKey(const Key('backup-now')));
+    await tester.runAsync(() async {
+      tester.widget<FilledButton>(find.byKey(const Key('backup-now'))).onPressed!();
+      await Future<void>.delayed(const Duration(milliseconds: 800));
+    });
+    await tester.pump();
     await settle();
     expect(find.byKey(const Key('backup-message')), findsOneWidget);
 
-    await tester.tap(find.text('Export / Email (latest backup)'));
+    await tester.ensureVisible(find.byKey(const Key('backup-export')));
+    await tester.runAsync(() async {
+      tester.widget<OutlinedButton>(find.byKey(const Key('backup-export'))).onPressed!();
+      await Future<void>.delayed(const Duration(milliseconds: 800));
+    });
+    await tester.pump();
     await settle();
     expect(sharedPath, isNotNull);
     expect(await File(sharedPath!).exists(), isTrue);
 
-    await tester.ensureVisible(find.text('Restore File (.db / .zip) 🔒'));
-    await tester.tap(find.text('Restore File (.db / .zip) 🔒'));
+    await tester.ensureVisible(find.byKey(const Key('backup-restore-file')));
+    await tester.runAsync(() async {
+      tester.widget<OutlinedButton>(find.byKey(const Key('backup-restore-file'))).onPressed!();
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+    });
     await tester.pumpAndSettle();
     expect(find.text('Confirm Restore'), findsOneWidget);
-    await tester.tap(find.text('Restore'));
+    await tester.runAsync(() async {
+      tester.widget<FilledButton>(find.byKey(const Key('confirm-restore'))).onPressed!();
+      await Future<void>.delayed(const Duration(milliseconds: 800));
+    });
+    await tester.pump();
     await settle();
     expect(find.text('Restore complete'), findsOneWidget);
     await tester.runAsync(() async {
@@ -183,7 +200,7 @@ void main() {
       expect(await metaValue(db, 'backup_marker'), 'UI-BACKUP-SOURCE');
     });
 
-    await tester.tap(find.text('Close & Restart'));
+    await tester.tap(find.byKey(const Key('restore-close-restart')));
     await tester.pump();
     expect(exitCalled, isTrue);
     expect(tester.takeException(), isNull);

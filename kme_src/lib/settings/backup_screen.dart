@@ -138,6 +138,7 @@ class _BackupScreenState extends State<BackupScreen> {
             child: const Text('Cancel'),
           ),
           FilledButton(
+            key: const Key('confirm-restore'),
             onPressed: () => Navigator.pop(dialogContext, true),
             child: const Text('Restore'),
           ),
@@ -169,6 +170,7 @@ class _BackupScreenState extends State<BackupScreen> {
           ),
           actions: [
             FilledButton(
+              key: const Key('restore-close-restart'),
               onPressed: () {
                 Navigator.pop(dialogContext);
                 if (widget.exitApp != null) {
