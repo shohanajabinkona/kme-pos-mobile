@@ -7,12 +7,15 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kme_pos_mobile/billing/sale_repository.dart';
 import 'package:kme_pos_mobile/db/database_helper.dart';
+import 'package:kme_pos_mobile/direct_sell/direct_sell_reconciliation_screen.dart';
 import 'package:kme_pos_mobile/expense/expense_repository.dart';
 import 'package:kme_pos_mobile/inventory/product_repository.dart';
 import 'package:kme_pos_mobile/purchase/grn_repository.dart';
 import 'package:kme_pos_mobile/reports/report_catalog.dart';
 import 'package:kme_pos_mobile/reports/report_center_screen.dart';
 import 'package:kme_pos_mobile/reports/report_table_screen.dart';
+import 'package:kme_pos_mobile/reports/reports_screen.dart';
+import 'package:kme_pos_mobile/warranty/warranty_screen.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 Future<void> settle(WidgetTester t, {int rounds = 8}) async {
@@ -135,6 +138,22 @@ void main() {
       final pay = await run('collection');
       expect(pay.summary, contains('In: 50.00'));
     });
+  });
+
+  testWidgets('screen-backed reports open their real screens', (t) async {
+    final screens = <String, Widget>{
+      'dashboard': const ReportsScreen(),
+      'warranty_mgmt': const WarrantyScreen(),
+      'ds_recon': const DirectSellReconciliationScreen(),
+    };
+    for (final id in screens.keys) {
+      final report = reportCatalog.firstWhere((d) => d.id == id);
+      expect(report.open, isNotNull);
+      await t.pumpWidget(MaterialApp(home: report.open!()));
+      await settle(t, rounds: 2);
+      expect(find.byType(Scaffold), findsOneWidget, reason: '$id should render its real screen');
+      expect(t.takeException(), isNull, reason: '$id screen initialization should not throw');
+    }
   });
 
   testWidgets('Reports Center screen lists all 50 and a report opens and scrolls', (t) async {

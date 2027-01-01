@@ -8,7 +8,7 @@ Android (Flutter/Dart, Material 3) port of the desktop **KME POS** (`kme_pos_202
 
 ## 2. Repository layout
 ```
-.github/workflows/qa.yml     tests (runs on push to qa/**, or manually)
+.github/workflows/qa.yml     tests (runs on push to qa/** and arena/**, or manually)
 .github/workflows/build.yml  release APK (runs on push to main, or manually) + GitHub Release
 kme_src/pubspec.yaml         dependencies
 kme_src/assets/schema.sql    the REAL desktop schema (90 tables, indexes, triggers)
@@ -81,7 +81,7 @@ Camera barcode scanning · WiFi/Bluetooth printers (A4/80mm/58mm) · WhatsApp sh
 
 ## 9. Open / next work
 - Focused Direct Sell isolation and store-credit probes/tests.
-- `daily_income`, `pnl`, and `item_profit` formula parity fixtures; the three screen-backed catalog entries are intentional, not missing reports.
+- Completed: `daily_income`, `pnl`, and `item_profit` now use the v7.68 calculation paths, with fixtures in `kme_src/test/financial_reports_parity_test.dart` and comparison notes in `docs/PARITY_COMPARISON.md`. The three screen-backed catalog entries remain intentional, not missing reports.
 - Real-device fixes and background sync (WorkManager) remain separate from logic parity.
 - `docs/GAP_LIST_desktop_vs_mobile.md` is historical; use `docs/PARITY_COMPARISON.md` for current decisions and do not treat old missing-feature claims as permission to remove APK options.
 
