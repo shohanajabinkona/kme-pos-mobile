@@ -134,6 +134,58 @@ List<dynamic> _reportJsonList(Object? raw) {
   }
 }
 
+/// Desktop uses the materialized KPIs only when meta.rollup_v2 is enabled.
+/// Keep the same daily/monthly selection and fall back to source rows otherwise.
+Future<Map<String, double>?> _dailyRollupKpis(Database db, String from, String to) async {
+  try {
+    final meta = await db.rawQuery("SELECT value FROM meta WHERE key='rollup_v2'");
+    if (meta.isEmpty || t(meta.first['value']) != '1') return null;
+    final fromDate = DateTime.tryParse(from);
+    final toDate = DateTime.tryParse(to);
+    final fullMonth = fromDate != null && toDate != null && from.length == 10 && to.length == 10 &&
+        fromDate.day == 1 && fromDate.year == toDate.year && fromDate.month == toDate.month &&
+        toDate.day == DateTime(toDate.year, toDate.month + 1, 0).day;
+    final allTime = from.isEmpty && to.isEmpty;
+    final singleDay = from.isNotEmpty && from == to;
+    final table = (allTime || fullMonth) ? 'monthly_summary_rollup' : 'daily_summary_rollup';
+    final args = <Object?>[];
+    final conditions = <String>[];
+    if (allTime) {
+      // No predicate: sum the complete monthly rollup.
+    } else if (fullMonth) {
+      conditions.add('month_key = ?');
+      args.add(from.substring(0, 7));
+    } else if (singleDay) {
+      conditions.add('day_key = ?');
+      args.add(from);
+    } else {
+      if (from.isNotEmpty) {
+        conditions.add('day_key >= ?');
+        args.add(from);
+      }
+      if (to.isNotEmpty) {
+        conditions.add('day_key <= ?');
+        args.add(to);
+      }
+    }
+    final where = conditions.isEmpty ? '' : ' WHERE ${conditions.join(' AND ')}';
+    final rows = await db.rawQuery('''
+      SELECT COALESCE(SUM(due_collected),0) AS collected,
+             COALESCE(SUM(due_discount),0) AS discount,
+             COALESCE(SUM(return_refund),0) AS refund
+      FROM $table$where
+    ''', args);
+    if (rows.isEmpty) return null;
+    return {
+      'due_collected': _d(rows.first['collected']),
+      'due_discount': _d(rows.first['discount']),
+      'return_refund': _d(rows.first['refund']),
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
 /// Daily Income is a cash/income statement, not a day-wise COGS report.
 /// These are the visible rows and totals from desktop kme_compute_daily_income.
 Future<ReportData> _runDailyIncome(Database db, String from, String to) async {
@@ -184,16 +236,21 @@ Future<ReportData> _runDailyIncome(Database db, String from, String to) async {
             ? 0.0
             : (double.tryParse(match.group(1)!.replaceAll(',', '')) ?? 0.0);
         final partLow = part.toLowerCase();
+        var recognized = false;
         if (partLow.contains('cash')) {
           addChannel('cash', value);
+          recognized = true;
         } else if (partLow.contains('bkash') || partLow.contains('nagad') || partLow.contains('rocket')) {
           addChannel('mobile', value);
+          recognized = true;
         } else if (partLow.contains('card') || partLow.contains('pos') || partLow.contains('bank')) {
           addChannel('card', value);
+          recognized = true;
         } else if (partLow.contains('storecredit')) {
           addChannel('other', value);
+          recognized = true;
         }
-        matched += value;
+        if (recognized) matched += value;
       }
       if (matched <= 0.001 && paid > 0) addChannel('cash', paid);
     } else if (low.contains('cash')) {
@@ -214,14 +271,18 @@ Future<ReportData> _runDailyIncome(Database db, String from, String to) async {
            COALESCE(SUM(COALESCE(due_discount,0)),0) AS discount
     FROM customer_due_collections WHERE $dueWhere
   ''', dueArgs);
-  final dueCollected = dueRows.isEmpty ? 0.0 : _d(dueRows.first['collected']);
-  final dueDiscount = dueRows.isEmpty ? 0.0 : _d(dueRows.first['discount']);
+  final directDueCollected = dueRows.isEmpty ? 0.0 : _d(dueRows.first['collected']);
+  final directDueDiscount = dueRows.isEmpty ? 0.0 : _d(dueRows.first['discount']);
 
   final returnArgs = <Object?>[];
   final returnWhere = _reportDateWhere('date', from, to, returnArgs);
-  final returnRefund = await _reportOne(db, '''
+  final directReturnRefund = await _reportOne(db, '''
     SELECT COALESCE(SUM(refund_amount),0) FROM sales_returns WHERE $returnWhere
   ''', returnArgs);
+  final rollup = await _dailyRollupKpis(db, from, to);
+  final dueCollected = rollup?['due_collected'] ?? directDueCollected;
+  final dueDiscount = rollup?['due_discount'] ?? directDueDiscount;
+  final returnRefund = rollup?['return_refund'] ?? directReturnRefund;
 
   final serviceArgs = <Object?>[];
   final serviceWhere = _reportDateWhere("COALESCE(NULLIF(delivery_date,''), date)", from, to, serviceArgs);

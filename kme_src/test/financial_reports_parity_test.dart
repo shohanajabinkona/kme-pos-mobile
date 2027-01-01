@@ -174,6 +174,13 @@ void main() {
     expect(daily.summary, contains('Inflow: 410.00'));
     expect(daily.summary, contains('Net Surplus: 290.00'));
 
+    // The same fixture also exercises desktop's materialized KPI path.
+    await put('meta', {'key': 'rollup_v2', 'value': '1'});
+    final rolledDaily = await run('daily_income');
+    expect(rolledDaily.rows, daily.rows);
+    expect(rolledDaily.summary, daily.summary);
+    await db.delete('meta', where: "key='rollup_v2'");
+
     final item = await run('item_profit');
     final itemRow = item.rows.singleWhere((row) => row[0] == 'P-LEG');
     expect(itemRow, [
