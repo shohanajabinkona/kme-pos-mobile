@@ -69,6 +69,15 @@ void main() {
     await rec.post(proposal: prop, actualCost: prop.estCost, adjExpense: 0, adjDiscount: 0, cashReceived: 0,
         notes: 'rc', createdBy: 'qa', channels: Map.of(prop.channels));
     final db = await DatabaseHelper.instance.database;
+    var duplicateError = '';
+    try {
+      await rec.post(proposal: prop, actualCost: prop.estCost, adjExpense: 0, adjDiscount: 0, cashReceived: 0,
+          notes: 'duplicate', createdBy: 'qa', channels: Map.of(prop.channels));
+    } catch (e) {
+      duplicateError = '$e';
+    }
+    check(duplicateError.isNotEmpty, 'post: stale/duplicate proposal is refused');
+    check((await db.query('direct_sell_reconciliations')).length == 1, 'post: duplicate attempt writes no second reconciliation');
     Future<int> unstamped(String t) async => Sqflite.firstIntValue(await db.rawQuery("SELECT COUNT(*) FROM $t WHERE COALESCE(ds_recon_period,'')=''"))!;
     check(await unstamped('direct_sell_collections') == 0 && await unstamped('direct_sell_returns') == 0 &&
         await unstamped('direct_sell_expenses') == 0 && await unstamped('direct_sell_advances') == 0, 'post: collection/return/expense/advance all stamped');

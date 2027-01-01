@@ -29,8 +29,9 @@ class DsPurchaseRow {
 /// One month's worth of still-unreconciled Direct Sell bills, computed
 /// fresh each time the Reconciliation screen opens -- mirrors the panel
 /// kme.py's `ds_open_recon_window` builds before letting the user Post
-/// (source ~line 35897 onward), reduced to exactly one calendar month
-/// per posting (see the class doc comment on why).
+/// (source ~line 35897 onward). Mobile selects one calendar period at a
+/// time and includes older unreconciled activity through its upper bound;
+/// this backlog rule is retained pending the desktop-source comparison.
 class DsReconProposal {
   final String periodType; // 'MONTH' | 'YEAR'
   final String periodKey; // 'YYYY-MM' or 'YYYY'
@@ -100,18 +101,14 @@ class DsReconciliation {
 ///
 /// SCOPE NOTE: the desktop's Reconciliation screen is a much larger
 /// surface than this -- it lets one posting bundle several months
-/// together (`included_months`), pulls in Direct Sell collections,
-/// returns, expenses and advances (none of which are ported to mobile:
-/// there's no UI anywhere to create a `direct_sell_collections`/
-/// `direct_sell_returns`/`direct_sell_expenses`/`direct_sell_advances`
-/// row), breaks received money down per payment channel
-/// (`channel_json`), and links purchase/GRN rows to the period
-/// (`purchase_json`). This port does exactly one thing well: reconcile
-/// ONE calendar month's worth of Direct Sell bills, with a single lump
-/// `cashReceived` figure instead of a per-channel breakdown, and post
-/// the resulting journal to the SAME 1230 (Direct Sell Clearing)
-/// account kme.py uses -- so a period posted here is 100% compatible
-/// with a desktop installation that later adds the richer screen.
+/// together (`included_months`) and links purchase/GRN rows to the period
+/// (`purchase_json`). The mobile implementation keeps the isolated
+/// collection/return/expense/advance forms and per-channel `channel_json`,
+/// but posts one proposal at a time. Its upper date bound deliberately
+/// picks up older still-unreconciled activity as backlog; the exact desktop
+/// period-selection rule still needs a desktop-source comparison before it
+/// is labelled parity. Posting uses the same 1230 (Direct Sell Clearing)
+/// account and balanced-journal structure.
 class DirectSellReconciliationRepository {
   final GlRepository gl;
   DirectSellReconciliationRepository({GlRepository? gl}) : gl = gl ?? GlRepository();
@@ -212,17 +209,33 @@ class DirectSellReconciliationRepository {
   }
 
   /// Goods that came back (action VENDOR, not yet reconciled) are not purchased.
-  Future<Map<String, double>> returnedQty(DatabaseExecutor db, List<int> billIds) async {
+  Future<Map<String, double>> returnedQty(
+    DatabaseExecutor db,
+    List<int> billIds, {
+    List<int>? returnIds,
+  }) async {
     final out = <String, double>{};
-    if (billIds.isEmpty) return out;
+    if (billIds.isEmpty || (returnIds != null && returnIds.isEmpty)) return out;
     final qm = List.filled(billIds.length, '?').join(',');
     final codes = <int, String>{
       for (final r in await db.rawQuery('SELECT id, product_id FROM sales_details WHERE sale_id IN ($qm)', billIds)) (r['id'] as int): '${r['product_id']}'
     };
+    // A proposal is a snapshot. If the cashier creates another return after
+    // opening it, that later return belongs to the next proposal, not to the
+    // purchase quantities shown in this one. The optional null form retains
+    // the original all-unreconciled-returns behaviour for callers without a
+    // proposal snapshot.
+    final returnFilter = returnIds == null
+        ? ''
+        : ' AND id IN (${List.filled(returnIds.length, '?').join(',')})';
+    final args = <Object?>[
+      ...billIds,
+      if (returnIds != null) ...returnIds,
+    ];
     final rows = await db.rawQuery(
         "SELECT COALESCE(items_json,'') j FROM direct_sell_returns WHERE COALESCE(ds_recon_period,'')='' AND COALESCE(goods_action,'VENDOR')='VENDOR' "
-        "AND original_bill_no IN (SELECT bill_no FROM sales WHERE id IN ($qm))",
-        billIds);
+        "AND original_bill_no IN (SELECT bill_no FROM sales WHERE id IN ($qm))$returnFilter",
+        args);
     for (final r in rows) {
       try {
         for (final it in (jsonDecode('${r['j']}'.isEmpty ? '[]' : '${r['j']}') as List)) {
@@ -240,7 +253,7 @@ class DirectSellReconciliationRepository {
     final db = await _db;
     if (p.billIds.isEmpty) return [];
     final qm = List.filled(p.billIds.length, '?').join(',');
-    final back = await returnedQty(db, p.billIds);
+    final back = await returnedQty(db, p.billIds, returnIds: p.retIds);
     final out = <DsPurchaseRow>[];
     for (final r in await db.rawQuery('SELECT product_id, COALESCE(SUM(qty),0) q FROM sales_details WHERE sale_id IN ($qm) GROUP BY product_id', p.billIds)) {
       final code = '${r['product_id']}';
@@ -409,8 +422,8 @@ class DirectSellReconciliationRepository {
   /// bills, scaled onto whatever `finalSales` the user actually posts
   /// (which may differ slightly from the raw sum if they hand-adjusted
   /// it) -- exact port of `kme_ds_recon_vat`'s formula (source
-  /// ~line 38688), minus its DS-returns subtraction term (returns aren't
-  /// ported, so there's nothing to subtract).
+  /// ~line 38688), including the DS-returns subtraction term when the
+  /// proposal contains returns.
   Future<double> _vatForPeriod(DatabaseExecutor exec, List<int> billIds, double finalSales, [List<int> retIds = const []]) async {
     if (billIds.isEmpty && retIds.isEmpty) return 0.0;
     var gross = 0.0, vat = 0.0;
@@ -460,6 +473,17 @@ class DirectSellReconciliationRepository {
   }) async {
     final bad = validatePurchases(purchases);
     if (bad != null) throw StateError(bad);
+    final numericInputs = <double>[
+      actualCost,
+      adjExpense,
+      adjDiscount,
+      cashReceived,
+      if (finalSalesOverride != null) finalSalesOverride,
+      if (channels != null) ...channels.values,
+    ];
+    if (numericInputs.any((v) => !v.isFinite)) {
+      throw ArgumentError('Reconciliation amounts must be finite numbers.');
+    }
     final vatProfile = await VatProfileRepository().load();
     final db = await _db;
     final now = DateTime.now();
@@ -471,6 +495,28 @@ class DirectSellReconciliationRepository {
     final profit = double.parse((finalSales - actualCost - adjExpense - adjDiscount).toStringAsFixed(2));
 
     await db.transaction((txn) async {
+      // A proposal is a snapshot. Before writing, prove that none of its
+      // rows has been swept into another reconciliation since it was built.
+      // This makes a repeated/stale Post roll back instead of double-counting
+      // the same bill, collection, return, expense, or advance.
+      Future<void> ensureUnposted(String table, List<int> ids) async {
+        if (ids.isEmpty) return;
+        final placeholders = List.filled(ids.length, '?').join(',');
+        final rows = await txn.rawQuery(
+            "SELECT id, COALESCE(ds_recon_period,'') rp FROM $table WHERE id IN ($placeholders)",
+            ids);
+        final byId = {for (final r in rows) r['id'] as int: '${r['rp']'}'};
+        if (ids.any((id) => !byId.containsKey(id) || byId[id]!.isNotEmpty)) {
+          throw StateError('Direct Sell reconciliation rows changed; rebuild the proposal before posting.');
+        }
+      }
+
+      await ensureUnposted('sales', proposal.billIds);
+      await ensureUnposted('direct_sell_collections', proposal.collIds);
+      await ensureUnposted('direct_sell_returns', proposal.retIds);
+      await ensureUnposted('direct_sell_expenses', proposal.expIds);
+      await ensureUnposted('direct_sell_advances', proposal.advIds);
+
       final postingKey = await _nextPostingKey(txn, proposal.periodKey, proposal.periodType);
       final modified = (finalSales - proposal.finalSales).abs() > 0.004;
       final reconId = await txn.insert('direct_sell_reconciliations', {

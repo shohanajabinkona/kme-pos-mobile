@@ -140,6 +140,94 @@ void main() {
     expect(problems, isEmpty, reason: problems.join('; '));
   });
 
+  test('DS return quantities are tracked by sales line id', () async {
+    final p = (await ProductRepository().list(query: 'DSM-1')).first;
+    final sale = await SaleRepository().checkout(
+      cart: [CartLine(p, 2), CartLine(p, 2)],
+      customerName: 'Duplicate Line Customer',
+      customerPhone: '01944444445',
+      discount: 0,
+      paidAmount: 0,
+      paymentMethod: 'Cash',
+      createdBy: 'qa',
+      directSell: true,
+      applyVat: false,
+    );
+    final before = await repo.returnItems(sale.billNo);
+    expect(before, hasLength(2));
+    final first = before.first;
+    final second = before.last;
+    await repo.saveReturn(
+      billNo: sale.billNo,
+      qtys: {first.id: 1},
+      refund: 0,
+      channel: 'Cash',
+      goodsAction: DsMoneyRepository.goodsActions.keys.first,
+    );
+    final after = await repo.returnItems(sale.billNo);
+    expect(after.firstWhere((i) => i.id == first.id).avail, 1);
+    expect(after.firstWhere((i) => i.id == second.id).avail, 2);
+  });
+
+  test('DS collection and return revalidate stale screen quantities', () async {
+    final p = (await ProductRepository().list(query: 'DSM-1')).first;
+    final collectionSale = await SaleRepository().checkout(
+      cart: [CartLine(p, 3)],
+      customerName: 'Stale Collection Customer',
+      customerPhone: '01944444446',
+      discount: 0,
+      paidAmount: 0,
+      paymentMethod: 'Cash',
+      createdBy: 'qa',
+      directSell: true,
+      applyVat: false,
+    );
+    final open = (await repo.openBills(q: collectionSale.billNo)).single;
+    await repo.saveCollection(bills: [open], mode: 'partial', amount: 50, channel: 'Cash');
+    var collectionError = '';
+    try {
+      await repo.saveCollection(bills: [open], mode: 'partial', amount: open.live, channel: 'Cash');
+    } catch (e) {
+      collectionError = '$e';
+    }
+    expect(collectionError, isNotEmpty);
+    expect((await repo.collections()).where((r) => r.name == 'Stale Collection Customer'), hasLength(1));
+
+    final returnSale = await SaleRepository().checkout(
+      cart: [CartLine(p, 2)],
+      customerName: 'Stale Return Customer',
+      customerPhone: '01944444447',
+      discount: 0,
+      paidAmount: 200,
+      paymentMethod: 'Cash',
+      createdBy: 'qa',
+      directSell: true,
+      applyVat: false,
+    );
+    final item = (await repo.returnItems(returnSale.billNo)).single;
+    await repo.saveReturn(
+      billNo: returnSale.billNo,
+      qtys: {item.id: 1},
+      refund: 0,
+      channel: 'Cash',
+      goodsAction: DsMoneyRepository.goodsActions.keys.first,
+    );
+    var returnError = '';
+    try {
+      await repo.saveReturn(
+        billNo: returnSale.billNo,
+        qtys: {item.id: 2},
+        refund: 0,
+        channel: 'Cash',
+        goodsAction: DsMoneyRepository.goodsActions.keys.first,
+      );
+    } catch (e) {
+      returnError = '$e';
+    }
+    expect(returnError, isNotEmpty);
+    expect((await repo.returns()).where((r) => r.name == 'Stale Return Customer'), hasLength(1));
+  });
+
   Future<void> settle(WidgetTester t, {int rounds = 8}) async {
     for (var i = 0; i < rounds; i++) {
       await t.runAsync(() => Future.delayed(const Duration(milliseconds: 120)));
@@ -166,7 +254,20 @@ void main() {
     await settle(t, rounds: 12);
     print('STEP saved');
     expect(find.textContaining('Receipt: DSC-'), findsOneWidget);
+    await t.runAsync(() async {
+      final rows = await (await DatabaseHelper.instance.database).query(
+        'direct_sell_collections',
+        where: 'customer_name=?',
+        whereArgs: ['Salam'],
+      );
+      expect(rows, hasLength(1));
+      expect((rows.single['amount'] as num).toDouble(), greaterThan(0));
+      expect(rows.single['ds_recon_period'], '');
+    });
+    expect(t.takeException(), isNull);
     print('OK   screen: pick bill, Save Collection, receipt shown');
+    await t.pumpWidget(const SizedBox.shrink());
+    await t.pump();
   });
 
   testWidgets('DS Return screen: pick bill, enter qty, save', (t) async {
@@ -186,6 +287,19 @@ void main() {
     await t.tap(find.byKey(const Key('dsr-save')));
     await settle(t, rounds: 12);
     expect(find.textContaining('Return No: DSR-'), findsOneWidget);
+    await t.runAsync(() async {
+      final rows = await (await DatabaseHelper.instance.database).query(
+        'direct_sell_returns',
+        where: 'original_bill_no=?',
+        whereArgs: [sale!.billNo],
+      );
+      expect(rows, hasLength(1));
+      expect(rows.single['ds_recon_period'], '');
+      expect(rows.single['goods_action'], isNotEmpty);
+    });
+    expect(t.takeException(), isNull);
     print('OK   screen: Return form saved a return');
+    await t.pumpWidget(const SizedBox.shrink());
+    await t.pump();
   });
 }

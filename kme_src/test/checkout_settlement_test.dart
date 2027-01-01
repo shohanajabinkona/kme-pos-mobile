@@ -114,6 +114,24 @@ void main() {
     expect(result.overpayLeftover, 10);
   });
 
+  test('overpayment without a phone cannot create unusable store credit', () {
+    expect(
+      () => CheckoutSettlement.calculate(
+        total: 100,
+        customerName: 'Named Customer Without Phone',
+        customerPhone: '',
+        paidAmount: 130,
+        paymentMethod: 'Cash',
+        storeCreditRequested: 0,
+        storeCreditAvailable: 0,
+        openDueRows: const [],
+        selectedDues: const [],
+        directSell: false,
+      ),
+      throwsArgumentError,
+    );
+  });
+
   test('optional UI cap reproduces desktop tender limiting', () {
     final result = CheckoutSettlement.calculate(
       total: 100,

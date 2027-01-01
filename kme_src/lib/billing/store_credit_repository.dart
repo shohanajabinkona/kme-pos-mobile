@@ -16,9 +16,11 @@ import '../db/database_helper.dart';
 /// Matching rule: this looks a customer's credit up by PHONE only (the
 /// desktop also falls back to matching by bare name when a customer has
 /// no phone on file, which is fragile/ambiguous for a quick mobile
-/// lookup and is NOT ported here -- a phone-less "Walking Customer"
-/// simply can't carry store credit on mobile, same as the desktop
-/// itself refuses to create an advance for one, source ~line 9290).
+/// lookup and is NOT ported here. Mobile therefore refuses an overpayment
+/// when the customer has no phone: a named phone-less customer would
+/// otherwise receive a credit that no later phone-based checkout can use.
+/// This is a mobile safety guard; the exact desktop name-fallback rule is
+/// still a separate parity comparison, not a claimed match).
 class StoreCreditRepository {
   Future<Database> get _db async => DatabaseHelper.instance.database;
 

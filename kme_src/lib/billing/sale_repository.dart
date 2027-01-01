@@ -107,8 +107,9 @@ class SaleResult {
 /// `ADV-{billNo}` Open credit (`createAdvance`) rather than discarded as
 /// unbooked "change" -- ports the `_leftover` branch (source
 /// ~line 9253-9290). For a Walking Customer with no phone, an overpayment
-/// has nowhere to go, so (matching kme.py exactly) checkout() throws
-/// instead of silently dropping it. The GL journal carries this as a
+/// has nowhere to go, so (matching the phone-only mobile lookup) checkout()
+/// throws instead of silently dropping it or creating an unusable credit.
+/// The GL journal carries this as a
 /// 1220 (Advance from Customers) debit when credit is redeemed and a 1220
 /// credit when a new advance is created, keeping every bill's journal
 /// balanced either way.
@@ -128,7 +129,7 @@ class SaleResult {
 /// Direct Sell: `directSell: true` ports kme.py's isolated POS mode
 /// (`_ds_mode`, source ~line 9094 onward) -- same cart/VAT/split-tender
 /// machinery as an ordinary bill, but it never touches stock (no FIFO
-/// allocation, no `sales_details` rows, no batch consumption -- source
+/// allocation, no batch consumption -- source
 /// ~line 9111/9210's `[] if _ds_mode else ...`), never redeems or
 /// creates store credit (blocked outright if requested, matching the
 /// desktop's own warning-and-refuse, source ~line 9095-9096; any
@@ -316,12 +317,11 @@ class SaleRepository {
       }
 
       // Direct Sell is isolated from stock on purpose -- kme.py's own
-      // finalize_sale skips the ENTIRE FIFO/batch/sales_details loop for
-      // it (source ~line 9111/9210: `for itm, allocs in ([] if _ds_mode
-      // else zip(cart, allocations_plan))`), because the whole point of
-      // the mode is selling goods the stock system never tracked. A
-      // Direct Sell bill therefore writes no `sales_details` rows and
-      // leaves every product's stock/batches untouched.
+      // finalize_sale skips the FIFO/batch allocation loop for it, because
+      // the whole point of the mode is selling goods the stock system never
+      // tracked. Item lines are still retained for the isolated return and
+      // reconciliation flows, but no batch is consumed and every product's
+      // stock/batches remain untouched.
       var cogsTotal = 0.0;
       if (directSell) {
         // Desktop also writes the bill's item lines for a Direct Sell bill

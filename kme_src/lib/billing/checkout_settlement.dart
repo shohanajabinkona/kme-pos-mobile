@@ -168,8 +168,11 @@ class CheckoutSettlement {
         ? _round2(_max0(tendered - amount1))
         : 0.0;
 
-    if (overpayLeftover > 0.001 && phone.isEmpty && name == 'Walking Customer') {
-      throw ArgumentError('Extra amount entered but no customer selected -- pick a client or use the exact amount.');
+    if (overpayLeftover > 0.001 && phone.isEmpty) {
+      // Store credit is looked up and redeemed by phone only. A named
+      // customer without a phone would otherwise create an Open credit
+      // that can never be used on a later bill.
+      throw ArgumentError('Extra amount entered but no mobile number selected -- pick a client with a phone or use the exact amount.');
     }
     if (due > 0.001 && (name == 'Walking Customer' || phone.isEmpty)) {
       throw ArgumentError('Customer name and mobile number are required for a due sale.');

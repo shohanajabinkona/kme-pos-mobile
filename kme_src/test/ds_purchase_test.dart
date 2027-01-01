@@ -107,6 +107,16 @@ void main() {
     rows.first.paid = 100;
     rows.first.method = 'Cash';
     check(DirectSellReconciliationRepository.validatePurchases(rows) == null, 'valid purchase row passes');
+
+    // A return created after the proposal was built is not part of that
+    // snapshot. It must not silently reduce this proposal's purchase qty.
+    final laterItems = await ds.returnItems(a.billNo);
+    await ds.saveReturn(billNo: a.billNo, qtys: {laterItems.first.id: 1}, refund: 0, channel: 'Cash', goodsAction: DsMoneyRepository.goodsActions.keys.elementAt(0));
+    final snapshotRows = await rec.purchaseRows(prop);
+    check(snapshotRows.length == 1 && (snapshotRows.first.qty - 4).abs() < 0.001, 'panel: later return does not alter an existing proposal snapshot');
+    final laterReturn = (await ds.returns()).firstWhere((r) => r.bill == a.billNo && !prop.retIds.contains(r.id));
+    await ds.deleteReturn(laterReturn.id);
+
     err = '';
     try {
       final bad = [DsPurchaseRow(code: 'DP-1', name: 'x', qty: 4, vendor: '', rate: 0)];

@@ -66,8 +66,8 @@ class DsMoneyRepository {
   }
 
   /// Open Direct Sell bills (live due > 0), optionally filtered by name/phone/bill.
-  Future<List<DsBillDue>> openBills({String q = ''}) async {
-    final db = await _db;
+  Future<List<DsBillDue>> openBills({String q = '', DatabaseExecutor? ex}) async {
+    final db = ex ?? await _db;
     final cm = await _collectedMap(db);
     final rows = await db.rawQuery(
         "SELECT bill_no, substr(date,1,10) d, COALESCE(customer_name,'') n, COALESCE(customer_phone,'') p, "
@@ -133,26 +133,45 @@ class DsMoneyRepository {
     bool useAdvance = false,
   }) async {
     if (bills.isEmpty) throw 'অন্তত একটি Direct Sell ইনভয়েস নির্বাচন করুন।';
+    if (!amount.isFinite) throw 'কালেকশনের পরিমাণ বৈধ সংখ্যা হতে হবে।';
+    if (bills.map((b) => b.billNo).toSet().length != bills.length) throw 'একই ইনভয়েস দুবার নির্বাচন করা হয়েছে।';
+    if (!const {'full', 'partial', 'selected'}.contains(mode)) throw 'কালেকশনের mode বৈধ নয়।';
     final dt = date.isEmpty ? _today() : date;
-    final ordered = [...bills]..sort((a, b) => a.date == b.date ? a.billNo.compareTo(b.billNo) : a.date.compareTo(b.date));
-    final liveSum = ordered.fold<double>(0, (s, b) => s + b.live);
-    var amt = mode == 'full' ? liveSum : amount;
-    if (amt <= 0) throw 'কালেকশনের পরিমাণ ০ হতে পারবে না।';
-    if (amt > liveSum + 0.005) throw 'প্রাপ্তি ${amt.toStringAsFixed(2)} নির্বাচিত ইনভয়েসের লাইভ বাকির (${liveSum.toStringAsFixed(2)}) চেয়ে বেশি।';
-    final alloc = <Map<String, Object>>[];
-    var left = amt;
-    for (final b in ordered) {
-      if (left <= 0.004) break;
-      final take = b.live < left ? b.live : left;
-      if (take <= 0) continue;
-      alloc.add({'bill_no': b.billNo, 'amount': double.parse(take.toStringAsFixed(4))});
-      left = double.parse((left - take).toStringAsFixed(4));
-    }
-    if (left > 0.005) throw '${left.toStringAsFixed(2)} টাকা বরাদ্দ করা যায়নি।';
-    final first = ordered.first;
     final db = await _db;
     late int id;
     await db.transaction((txn) async {
+      // The screen's due values are only a hint. Re-read every selected
+      // bill and the collections already allocated inside this transaction
+      // so a concurrent collection cannot make the live due negative.
+      final fresh = await openBills(ex: txn);
+      final byBill = {for (final b in fresh) b.billNo: b};
+      final selected = <DsBillDue>[];
+      for (final b in bills) {
+        final current = byBill[b.billNo];
+        if (current == null) {
+          throw '${b.billNo}: লাইভ বাকি নেই অথবা বিল Cancelled হয়েছে।';
+        }
+        selected.add(current);
+      }
+      selected.sort((a, b) => a.date == b.date ? a.billNo.compareTo(b.billNo) : a.date.compareTo(b.date));
+      final liveSum = selected.fold<double>(0, (s, b) => s + b.live);
+      final amt = mode == 'full' ? liveSum : amount;
+      if (amt <= 0) throw 'কালেকশনের পরিমাণ ০ হতে পারবে না।';
+      if (amt > liveSum + 0.005) {
+        throw 'প্রাপ্তি ${amt.toStringAsFixed(2)} নির্বাচিত ইনভয়েসের লাইভ বাকির (${liveSum.toStringAsFixed(2)}) চেয়ে বেশি।';
+      }
+      final alloc = <Map<String, Object>>[];
+      var left = amt;
+      for (final b in selected) {
+        if (left <= 0.004) break;
+        final take = b.live < left ? b.live : left;
+        if (take <= 0) continue;
+        alloc.add({'bill_no': b.billNo, 'amount': double.parse(take.toStringAsFixed(4))});
+        left = double.parse((left - take).toStringAsFixed(4));
+      }
+      if (left > 0.005) throw '${left.toStringAsFixed(2)} টাকা বরাদ্দ করা যায়নি।';
+      final first = selected.first;
+
       var advUse = 0.0;
       if (useAdvance && first.phone.isNotEmpty) {
         final open = await advanceOpenFor(first.phone, ex: txn);
@@ -161,7 +180,7 @@ class DsMoneyRepository {
       }
       id = await txn.insert('direct_sell_collections', {
         'date': dt,
-        'bill_no': ordered.length == 1 ? first.billNo : '${ordered.length} bills',
+        'bill_no': selected.length == 1 ? first.billNo : '${selected.length} bills',
         'customer_name': first.name,
         'customer_phone': first.phone,
         'amount': amt,
@@ -318,28 +337,39 @@ class DsMoneyRepository {
     ];
   }
 
-  Future<List<DsReturnItem>> returnItems(String billNo) async {
-    final db = await _db;
+  Future<List<DsReturnItem>> returnItems(String billNo, {DatabaseExecutor? ex}) async {
+    final db = ex ?? await _db;
     final lines = await db.rawQuery(
         "SELECT id, COALESCE(name,'') n, COALESCE(qty,0) q, COALESCE(unit_price,0) up, COALESCE(cost_price,0) cp FROM sales_details WHERE bill_no=? ORDER BY id", [billNo]);
-    final back = <String, double>{};
+    // Current rows carry the sales_details id, so two lines with the same
+    // product/name are returned independently. Keep the name fallback for
+    // older rows written before ids were stored in items_json.
+    final backById = <int, double>{};
+    final backByName = <String, double>{};
     for (final r in await db.rawQuery("SELECT COALESCE(items_json,'') j FROM direct_sell_returns WHERE original_bill_no=?", [billNo])) {
       try {
-        for (final it in (jsonDecode('${r['j']}') as List)) {
-          final k = '${it['name']}';
-          back[k] = (back[k] ?? 0) + ((it['qty'] as num?)?.toDouble() ?? 0);
+        for (final it in (jsonDecode('${r['j']}'.isEmpty ? '[]' : '${r['j']}') as List)) {
+          final qty = (it['qty'] as num?)?.toDouble() ?? 0;
+          final id = (it['id'] as num?)?.toInt();
+          if (id != null) {
+            backById[id] = (backById[id] ?? 0) + qty;
+          } else {
+            final name = '${it['name']}';
+            backByName[name] = (backByName[name] ?? 0) + qty;
+          }
         }
       } catch (_) {}
     }
     return [
       for (final l in lines)
         DsReturnItem(l['id'] as int, '${l['n']}', (l['q'] as num).toDouble(),
-            ((l['q'] as num).toDouble() - (back['${l['n']}'] ?? 0)).clamp(0.0, double.infinity), (l['up'] as num).toDouble(), (l['cp'] as num).toDouble())
+            ((l['q'] as num).toDouble() - (backById[l['id'] as int] ?? backByName['${l['n']}'] ?? 0)).clamp(0.0, double.infinity),
+            (l['up'] as num).toDouble(), (l['cp'] as num).toDouble())
     ];
   }
 
-  Future<double> liveDue(String billNo) async {
-    final db = await _db;
+  Future<double> liveDue(String billNo, {DatabaseExecutor? ex}) async {
+    final db = ex ?? await _db;
     final r = await db.rawQuery("SELECT COALESCE(due_amount,0) d FROM sales WHERE bill_no=?", [billNo]);
     if (r.isEmpty) return 0;
     final cm = await _collectedMap(db);
@@ -348,8 +378,8 @@ class DsMoneyRepository {
   }
 
   /// Value of returned lines after the bill's own discount (ds_return_value).
-  Future<double> returnValue(String billNo, double gross) async {
-    final db = await _db;
+  Future<double> returnValue(String billNo, double gross, {DatabaseExecutor? ex}) async {
+    final db = ex ?? await _db;
     final r = await db.rawQuery("SELECT COALESCE(subtotal,0) s, COALESCE(total,0) t FROM sales WHERE bill_no=?", [billNo]);
     if (r.isEmpty || (r.first['s'] as num) <= 0) return double.parse(gross.toStringAsFixed(2));
     return double.parse((gross * (r.first['t'] as num).toDouble() / (r.first['s'] as num).toDouble()).toStringAsFixed(2));
@@ -366,30 +396,64 @@ class DsMoneyRepository {
     String date = '',
     String note = '',
   }) async {
-    final items = [for (final i in await returnItems(billNo)) if ((qtys[i.id] ?? 0) > 0) i];
-    for (final i in items) {
-      if (qtys[i.id]! > i.avail + 0.0001) throw '${i.name}: ফেরত পরিমাণ ০ থেকে ${i.avail} এর মধ্যে হতে হবে।';
+    if (!refund.isFinite) throw 'রিফান্ডের পরিমাণ বৈধ সংখ্যা হতে হবে।';
+    for (final entry in qtys.entries) {
+      if (!entry.value.isFinite || entry.value < 0) throw 'ফেরত পরিমাণ বৈধ সংখ্যা হতে হবে।';
     }
-    if (items.isEmpty && refund <= 0) throw 'ফেরত আইটেমের পরিমাণ অথবা রিফান্ড টাকা দিন।';
-    final gross = items.fold<double>(0, (s, i) => s + qtys[i.id]! * i.price);
-    final cost = items.fold<double>(0, (s, i) => s + qtys[i.id]! * i.cost);
-    final value = await returnValue(billNo, gross);
-    final live = await liveDue(billNo);
-    final cashMax = (value - live) < 0 ? 0.0 : double.parse((value - live).toStringAsFixed(2));
-    var ref = refund;
-    if (ref <= 0) ref = cashMax;
-    if (value > 0 && ref > cashMax + 0.01) {
-      throw 'বিলে বাকি ${live.toStringAsFixed(2)} আছে। বাকি কাটলে নগদ রিফান্ড সর্বোচ্চ ${cashMax.toStringAsFixed(2)}।';
-    }
-    final dueAdj = value > 0 ? double.parse(((value - ref).clamp(0.0, live)).toStringAsFixed(2)) : 0.0;
     final dt = date.isEmpty ? _today() : date;
     final db = await _db;
-    final bill = await db.rawQuery("SELECT COALESCE(customer_name,'') n, COALESCE(customer_phone,'') p FROM sales WHERE bill_no=? LIMIT 1", [billNo]);
-    if (bill.isEmpty) throw 'বিল পাওয়া যায়নি।';
     late String rno;
     await db.transaction((txn) async {
-      final c = await txn.rawQuery("SELECT COUNT(*) c FROM direct_sell_returns WHERE date=?", [dt]);
-      rno = 'DSR-${dt.replaceAll('-', '')}-${(c.first['c'] as int) + 1}';
+      // Re-read the bill and all return quantities inside the write
+      // transaction. A stale screen must never over-return or write a DS
+      // return against an ordinary stock sale.
+      final bill = await txn.rawQuery(
+          "SELECT COALESCE(customer_name,'') n, COALESCE(customer_phone,'') p, COALESCE(sale_mode,'STOCK_SELL') mode, COALESCE(status,'Completed') st FROM sales WHERE bill_no=? LIMIT 1",
+          [billNo]);
+      if (bill.isEmpty) throw 'বিল পাওয়া যায়নি।';
+      if (bill.first['mode'] != 'DIRECT_SELL') throw 'শুধু Direct Sell বিলে এই রিটার্ন সেভ করা যাবে।';
+      if (bill.first['st'] == 'Cancelled') throw 'Cancelled বিলে রিটার্ন সেভ করা যাবে না।';
+
+      final availableItems = await returnItems(billNo, ex: txn);
+      final byId = {for (final i in availableItems) i.id: i};
+      final items = <DsReturnItem>[];
+      for (final entry in qtys.entries) {
+        final qty = entry.value;
+        if (qty <= 0) continue;
+        final item = byId[entry.key];
+        if (item == null) throw 'বিলের সাথে মিলে না এমন আইটেম নির্বাচন করা হয়েছে।';
+        if (qty > item.avail + 0.0001) {
+          throw '${item.name}: ফেরত পরিমাণ ০ থেকে ${item.avail} এর মধ্যে হতে হবে।';
+        }
+        items.add(item);
+      }
+      if (items.isEmpty && refund <= 0) throw 'ফেরত আইটেমের পরিমাণ অথবা রিফান্ড টাকা দিন।';
+
+      final gross = items.fold<double>(0, (s, i) => s + qtys[i.id]! * i.price);
+      final cost = items.fold<double>(0, (s, i) => s + qtys[i.id]! * i.cost);
+      final value = await returnValue(billNo, gross, ex: txn);
+      final live = await liveDue(billNo, ex: txn);
+      final cashMax = (value - live) < 0 ? 0.0 : double.parse((value - live).toStringAsFixed(2));
+      var ref = refund;
+      if (ref <= 0) ref = cashMax;
+      if (value > 0 && ref > cashMax + 0.01) {
+        throw 'বিলে বাকি ${live.toStringAsFixed(2)} আছে। বাকি কাটলে নগদ রিফান্ড সর্বোচ্চ ${cashMax.toStringAsFixed(2)}।';
+      }
+      final dueAdj = value > 0 ? double.parse(((value - ref).clamp(0.0, live)).toStringAsFixed(2)) : 0.0;
+
+      // MAX(id)+1 plus a collision probe avoids duplicate return numbers
+      // after a row has been deleted.
+      final maxId = await txn.rawQuery('SELECT COALESCE(MAX(id),0) m FROM direct_sell_returns');
+      var sequence = (maxId.first['m'] as int) + 1;
+      while (true) {
+        final candidate = 'DSR-${dt.replaceAll('-', '')}-$sequence';
+        final clash = await txn.query('direct_sell_returns', where: 'return_no=?', whereArgs: [candidate], limit: 1);
+        if (clash.isEmpty) {
+          rno = candidate;
+          break;
+        }
+        sequence++;
+      }
       await txn.insert('direct_sell_returns', {
         'return_no': rno,
         'date': dt,
