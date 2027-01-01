@@ -75,6 +75,28 @@ void main() {
     }
     expect(applyError, isNotEmpty);
 
+    // Two advances for one client: applying the second row must not consume
+    // the older row merely because both have the same phone number.
+    const selectedPhone = '01955555555';
+    await bill('DS-ADVANCE-SELECTED', '2026-01-03 10:00:00', selectedPhone, 100);
+    final olderAdvanceId = await repo.saveAdvance(
+      name: 'Older Advance', phone: selectedPhone, amount: 80, channel: 'Cash', date: '2026-01-03',
+    );
+    final selectedAdvanceId = await repo.saveAdvance(
+      name: 'Selected Advance', phone: selectedPhone, amount: 70, channel: 'Nagad', date: '2026-01-04',
+    );
+    await repo.applyAdvance(advanceId: selectedAdvanceId, billNo: 'DS-ADVANCE-SELECTED', amount: 30);
+    final olderAdvance = (await repo.advances()).singleWhere((r) => r.id == olderAdvanceId);
+    final chosenAdvance = (await repo.advances()).singleWhere((r) => r.id == selectedAdvanceId);
+    expect(olderAdvance.applied, 0);
+    expect(chosenAdvance.applied, 30);
+    expect(chosenAdvance.status, 'Open');
+    expect(await repo.advanceOpenFor(selectedPhone), 120);
+    expect(await repo.liveDue('DS-ADVANCE-SELECTED'), 70);
+    final selectedCollection = (await db.query('direct_sell_collections', where: 'bill_no=?', whereArgs: ['DS-ADVANCE-SELECTED'])).single;
+    expect(selectedCollection['cash_part'], 0);
+    expect(selectedCollection['advance_part'], 30);
+
     const cancelPhone = '01933333333';
     await bill('DS-CANCEL', '2026-01-04 09:00:00', cancelPhone, 100);
     final cancelAdvanceId = await repo.saveAdvance(

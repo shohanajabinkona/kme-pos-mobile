@@ -1443,17 +1443,55 @@ final List<ReportDef> reportCatalog = [
   ReportDef(
     id: 'ds_bills', group: 'Direct Sell', icon: '🧾', title: 'Direct Sell Bills (isolated)',
     cols: const [
-      RCol('Bill No', 110), RCol('Date', 90), RCol('Customer', 140), RCol('Mode', 90),
+      // Keep the APK's original columns and append the desktop v7.68 fields.
+      RCol('Bill No', 110), RCol('Date', 90), RCol('Customer', 170), RCol('Mode', 90),
       RCol('Net Bill', 90, right: true), RCol('Paid', 90, right: true), RCol('Due', 90, right: true),
+      RCol('Items', 55), RCol('Live Due', 85, right: true), RCol('Return (direct)', 90, right: true),
+      RCol('Channel', 80), RCol('Est. Profit', 85, right: true), RCol('Recon Period', 90),
+      RCol('VAT (DS)', 75, right: true),
     ],
     run: (db, f, to) async {
-      final rows = await db.rawQuery(_q(r'''
-        SELECT bill_no, substr(date,1,10) AS d, customer_name, sale_mode, total, paid_amount, due_amount, status
-        FROM sales WHERE COALESCE(sale_mode,'STOCK_SELL')!='STOCK_SELL' AND substr(date,1,10) BETWEEN ? AND ?
-        ORDER BY date DESC, id DESC'''), [f, to]);
-      final ok = rows.where((r) => t(r['status']) != 'Cancelled').toList();
-      return _table(rows, [_k('bill_no'), _k('d'), _k('customer_name'), _k('sale_mode'), _m('total'), _m('paid_amount'), _m('due_amount')],
-          'Bills: ${ok.length}   Net: ${fmt(_sum(ok, 'total'))}   Paid: ${fmt(_sum(ok, 'paid_amount'))}   Due: ${fmt(_sum(ok, 'due_amount'))}');
+      // ds_bills_rows: only DIRECT_SELL, not every non-stock sale mode. The
+      // collection map includes legacy rows and return due_adjust, just like
+      // the desktop Bills and Due Collection windows.
+      final collected = await dsCollectedMap(db);
+      final returned = <String, double>{};
+      for (final r in await db.rawQuery(
+          'SELECT original_bill_no, SUM(COALESCE(refund_amount,0)+COALESCE(due_adjust,0)) ret '
+          'FROM direct_sell_returns GROUP BY 1')) {
+        final bill = t(r['original_bill_no']);
+        if (bill.isNotEmpty) returned[bill] = _d(r['ret']);
+      }
+      final rows = <Rec>[];
+      for (final r in await db.rawQuery(_q(r'''
+        SELECT bill_no, substr(date,1,10) AS d, COALESCE(customer_name,'') n, COALESCE(customer_phone,'') p,
+               COALESCE(sale_mode,'STOCK_SELL') mode, COALESCE(items_count,0) items, COALESCE(total,0) total,
+               COALESCE(paid_amount,0) paid, COALESCE(due_amount,0) due, COALESCE(payment_method,'') pm,
+               COALESCE(ds_recon_period,'') rp, COALESCE(vat_amount,0) vat,
+               COALESCE((SELECT SUM(sd.cost_price*sd.qty) FROM sales_details sd WHERE sd.sale_id=sales.id),0) cost
+        FROM sales WHERE COALESCE(sale_mode,'STOCK_SELL')='DIRECT_SELL'
+          AND COALESCE(status,'Completed')!='Cancelled' AND substr(date,1,10) BETWEEN ? AND ?
+        ORDER BY date, id'''), [f, to])) {
+        final bill = t(r['bill_no']);
+        final live = _round2(_d(r['due']) - (collected[bill] ?? 0));
+        rows.add({
+          'd': r['d'], 'bill': bill, 'cust': '${t(r['n'])} ${t(r['p'])}'.trim(), 'mode': r['mode'],
+          'items': r['items'], 'total': r['total'], 'paid': r['paid'], 'due': r['due'],
+          'live': live < 0 ? 0 : live, 'ret': returned[bill] ?? 0,
+          'ch': dsNormChannel(t(r['pm'])), 'profit': _d(r['total']) - _d(r['cost']),
+          'rp': t(r['rp']).isEmpty ? 'অমীমাংসিত' : r['rp'], 'vat': r['vat'],
+        });
+      }
+      final gross = _sum(rows, 'total');
+      final ret = _sum(rows, 'ret');
+      return _table(rows, [
+        _k('bill'), _dt('d'), _k('cust'), _k('mode'), _m('total'), _m('paid'), _m('due'),
+        _n('items'), _m('live'), _m('ret'), _k('ch'), _m('profit'), _k('rp'), _m('vat'),
+      ], 'Bills: ${rows.length}   |   Net: ${fmt(gross)}   |   Paid: ${fmt(_sum(rows, 'paid'))}   |   '
+          'Due: ${fmt(_sum(rows, 'due'))}   |   Live due: ${fmt(_sum(rows, 'live'))}   |   '
+          'Return: ${fmt(ret)}   |   Net after returns: ${fmt(gross - ret)}   |   VAT (DS): ${fmt(_sum(rows, 'vat'))}   |   '
+          'Est. profit: ${fmt(_sum(rows, 'profit'))} BDT   |   '
+          'No main stock/P&L/balance-sheet effect before Reconciliation Post.');
     },
   ),
   ReportDef(
@@ -1477,17 +1515,59 @@ final List<ReportDef> reportCatalog = [
     },
   ),
   ReportDef(
-    id: 'ds_adjusted', group: 'Direct Sell', icon: '📑', title: 'Direct Sell Adjusted Summary 🔒', locked: true, hasDate: false,
+    id: 'ds_adjusted', group: 'Direct Sell', icon: '📑', title: 'Direct Sell Adjusted Summary 🔒', locked: true, hasDate: true,
     cols: const [
+      // Original APK columns first; the additional posted-layer fields are
+      // additive, so no existing report option is removed.
       RCol('Type', 70), RCol('Period', 90), RCol('Final Sales', 100, right: true), RCol('Actual Cost', 100, right: true),
       RCol('Adj Expense', 100, right: true), RCol('Adj Discount', 100, right: true), RCol('Est. Profit', 100, right: true), RCol('Status', 80),
+      RCol('Included bill-months', 150), RCol('Cash Received', 100, right: true), RCol('Due (direct)', 100, right: true),
+      RCol('Main Stock Sales', 110, right: true), RCol('Grand total', 100, right: true), RCol('Modified?', 80),
+      RCol('Posted At', 120), RCol('Posted By', 100),
     ],
     run: (db, f, to) async {
-      final rows = await db.rawQuery(_q(r'''
-        SELECT period_type, period_key, final_sales, actual_cost, adj_expense, adj_discount, est_profit, status
-        FROM direct_sell_reconciliations ORDER BY period_key DESC, id DESC'''));
-      return _table(rows, [_k('period_type'), _k('period_key'), _m('final_sales'), _m('actual_cost'), _m('adj_expense'), _m('adj_discount'), _m('est_profit'), _k('status')],
-          'Periods: ${rows.length}   Est. profit: ${fmt(_sum(rows, 'est_profit'))}');
+      final rows = <Rec>[];
+      for (final r in await db.rawQuery(_q(r'''
+        SELECT period_type, period_key, final_sales, actual_cost, adj_expense, adj_discount, est_profit, status,
+               included_months, cash_received, due_outstanding, posted_at, posted_by, modified
+        FROM direct_sell_reconciliations ORDER BY period_key DESC, id DESC'''))) {
+        final key = t(r['period_key']);
+        final parts = key.split('-');
+        final year = int.tryParse(parts.first) ?? 0;
+        if (year <= 0) continue;
+        final parsedMonth = parts.length > 1 ? int.tryParse(parts[1]) ?? 1 : 1;
+        final month = parsedMonth < 1 ? 1 : parsedMonth > 12 ? 12 : parsedMonth;
+        final start = parts.length > 1 ? '$key-01' : '$key-01-01';
+        final endDate = parts.length > 1 ? DateTime(year, month + 1, 0) : DateTime(year, 12, 31);
+        final end = endDate.toIso8601String().substring(0, 10);
+        // A posted period overlaps the report range when either its start or
+        // its end falls inside the range (or the range contains the period).
+        if (f.isNotEmpty && end.compareTo(f) < 0) continue;
+        if (to.isNotEmpty && start.compareTo(to) > 0) continue;
+        final main = await db.rawQuery(_q(r'''
+          SELECT COALESCE(SUM(total),0) sales FROM sales
+          WHERE COALESCE(sale_mode,'STOCK_SELL')='STOCK_SELL'
+            AND substr(date,1,10) BETWEEN ? AND ?'''), [start, end]);
+        final mainSales = main.isEmpty ? 0.0 : _d(main.first['sales']);
+        final finalSales = _d(r['final_sales']);
+        rows.add({
+          ...r,
+          'included': t(r['included_months']).isEmpty ? key : r['included_months'],
+          'main': mainSales,
+          'grand': mainSales + finalSales,
+          'modified_text': ((r['modified'] as num?)?.toInt() ?? 0) != 0 ? 'Yes ⚠' : 'No',
+          'posted_short': t(r['posted_at']).length > 16 ? t(r['posted_at']).substring(0, 16) : t(r['posted_at']),
+        });
+      }
+      return _table(rows, [
+        _k('period_type'), _k('period_key'), _m('final_sales'), _m('actual_cost'), _m('adj_expense'),
+        _m('adj_discount'), _m('est_profit'), _k('status'), _k('included'), _m('cash_received'),
+        _m('due_outstanding'), _m('main'), _m('grand'), _k('modified_text'), _k('posted_short'), _k('posted_by'),
+      ], 'Periods: ${rows.length}   Est. profit: ${fmt(_sum(rows, 'est_profit'))}   |   '
+          'Direct Sell adjusted sales: ${fmt(_sum(rows, 'final_sales'))}   |   cost: ${fmt(_sum(rows, 'actual_cost'))}   |   '
+          'expense: ${fmt(_sum(rows, 'adj_expense'))}   |   discount: ${fmt(_sum(rows, 'adj_discount'))}   |   '
+          'channel receipts: ${fmt(_sum(rows, 'cash_received'))}   |   main (stock) sales: ${fmt(_sum(rows, 'main'))}   |   '
+          'Grand total: ${fmt(_sum(rows, 'grand'))} BDT');
     },
   ),
   ReportDef(
@@ -1520,41 +1600,72 @@ final List<ReportDef> reportCatalog = [
       RCol('Cash part', 90, right: true), RCol('Due / Open', 100, right: true),
     ],
     run: (db, f, to) async {
-      // Same ledger as the desktop: bills, collections, refunds, advances (type column);
-      // type the client's name or phone in the search box to see one client.
-      final rows = <Map<String, Object?>>[];
+      // Same ledger as desktop ds_customer_statement: bills, collections,
+      // refunds, advances and separate DS expenses. The generic report search
+      // box filters the client/name/phone columns without another query.
+      final rows = <Rec>[];
       for (final r in await db.rawQuery(_q(r'''
-          SELECT substr(date,1,10) d, customer_name nm, customer_phone ph, bill_no ref, sale_mode ch, total, paid_amount, due_amount
-          FROM sales WHERE COALESCE(sale_mode,'STOCK_SELL')!='STOCK_SELL' AND COALESCE(status,'Completed')!='Cancelled'
+          SELECT substr(date,1,10) d, customer_name nm, customer_phone ph, bill_no ref, payment_method pm,
+                 total, paid_amount, due_amount
+          FROM sales WHERE COALESCE(sale_mode,'STOCK_SELL')='DIRECT_SELL' AND COALESCE(status,'Completed')!='Cancelled'
             AND substr(date,1,10) BETWEEN ? AND ?'''), [f, to])) {
-        rows.add({'d': r['d'], 'who': '${t(r['nm'])} ${t(r['ph'])}'.trim(), 'type': 'Bill', 'ref': r['ref'], 'ch': r['ch'], 'in': r['total'], 'set': null, 'cash': r['paid_amount'], 'due': r['due_amount']});
+        rows.add({'d': r['d'], 'who': '${t(r['nm'])} ${t(r['ph'])}'.trim(), 'type': 'Bill', 'ref': r['ref'],
+            'ch': dsNormChannel(t(r['pm'])), 'in': r['total'], 'set': null, 'cash': r['paid_amount'], 'due': r['due_amount']});
       }
       for (final r in await db.rawQuery(_q(r'''
-          SELECT substr(date,1,10) d, customer_name nm, customer_phone ph, bill_no ref, payment_method ch, amount, cash_part, advance_part
+          SELECT substr(date,1,10) d, customer_name nm, customer_phone ph, bill_no ref, payment_method pm,
+                 amount, cash_part, advance_part
           FROM direct_sell_collections WHERE substr(date,1,10) BETWEEN ? AND ?'''), [f, to])) {
-        rows.add({'d': r['d'], 'who': '${t(r['nm'])} ${t(r['ph'])}'.trim(), 'type': ((r['ch'] ?? '') == 'Advance') ? 'Collection (advance)' : 'Collection', 'ref': r['ref'], 'ch': r['ch'], 'in': null, 'set': r['amount'], 'cash': r['cash_part'], 'due': r['advance_part']});
+        rows.add({'d': r['d'], 'who': '${t(r['nm'])} ${t(r['ph'])}'.trim(),
+            'type': t(r['pm']) == 'Advance' ? 'Collection (advance)' : 'Collection', 'ref': r['ref'],
+            'ch': dsNormChannel(t(r['pm'])), 'in': null, 'set': r['amount'], 'cash': r['cash_part'], 'due': r['advance_part']});
       }
       for (final r in await db.rawQuery(_q(r'''
-          SELECT substr(date,1,10) d, customer_name nm, customer_phone ph, return_no ref, refund_mode ch, refund_amount
+          SELECT substr(date,1,10) d, customer_name nm, customer_phone ph, return_no ref, refund_mode pm, refund_amount
           FROM direct_sell_returns WHERE substr(date,1,10) BETWEEN ? AND ?'''), [f, to])) {
-        rows.add({'d': r['d'], 'who': '${t(r['nm'])} ${t(r['ph'])}'.trim(), 'type': 'Return (refund)', 'ref': r['ref'], 'ch': r['ch'], 'in': null, 'set': r['refund_amount'], 'cash': null, 'due': null});
+        rows.add({'d': r['d'], 'who': '${t(r['nm'])} ${t(r['ph'])}'.trim(), 'type': 'Return (refund)', 'ref': r['ref'],
+            'ch': dsNormChannel(t(r['pm'])), 'in': null, 'set': r['refund_amount'], 'cash': null, 'due': null});
       }
       for (final r in await db.rawQuery(_q(r'''
-          SELECT substr(date,1,10) d, id, customer_name nm, customer_phone ph, payment_method ch, amount, applied
+          SELECT substr(date,1,10) d, id, customer_name nm, customer_phone ph, payment_method pm, amount, applied
           FROM direct_sell_advances WHERE substr(date,1,10) BETWEEN ? AND ?'''), [f, to])) {
-        final open = ((r['amount'] as num?) ?? 0) - ((r['applied'] as num?) ?? 0);
-        rows.add({'d': r['d'], 'who': '${t(r['nm'])} ${t(r['ph'])}'.trim(), 'type': 'Advance received', 'ref': 'DSA-${r['id']}', 'ch': r['ch'], 'in': r['amount'], 'set': null, 'cash': null, 'due': open < 0 ? 0 : open});
+        final open = _d(r['amount']) - _d(r['applied']);
+        rows.add({'d': r['d'], 'who': '${t(r['nm'])} ${t(r['ph'])}'.trim(), 'type': 'Advance received',
+            'ref': 'DSA-${r['id']}', 'ch': dsNormChannel(t(r['pm'])), 'in': r['amount'], 'set': null, 'cash': null,
+            'due': open < 0 ? 0 : open});
+      }
+      for (final r in await db.rawQuery(_q(r'''
+          SELECT substr(date,1,10) d, category, amount, payment_method pm
+          FROM direct_sell_expenses WHERE substr(date,1,10) BETWEEN ? AND ?'''), [f, to])) {
+        rows.add({'d': r['d'], 'who': '', 'type': 'Expense', 'ref': r['category'],
+            'ch': dsNormChannel(t(r['pm'])), 'in': null, 'set': r['amount'], 'cash': null, 'due': null});
       }
       rows.sort((a, b) => '${a['d']}'.compareTo('${b['d']}'));
       String mm(Object? v) => v == null ? '' : fmt(v);
-      final bills = rows.where((r) => r['type'] == 'Bill');
-      final billT = bills.fold<double>(0, (a, r) => a + ((r['in'] as num?) ?? 0).toDouble());
-      final dueT = bills.fold<double>(0, (a, r) => a + ((r['due'] as num?) ?? 0).toDouble());
-      final setT = rows.where((r) => '${r['type']}'.startsWith('Collection')).fold<double>(0, (a, r) => a + ((r['set'] as num?) ?? 0).toDouble());
-      final retT = rows.where((r) => r['type'] == 'Return (refund)').fold<double>(0, (a, r) => a + ((r['set'] as num?) ?? 0).toDouble());
-      final live = dueT - setT;
-      return _table(rows, [(r) => t(r['d']), (r) => t(r['who']), (r) => t(r['type']), (r) => t(r['ref']), (r) => t(r['ch']), (r) => mm(r['in']), (r) => mm(r['set']), (r) => mm(r['cash']), (r) => mm(r['due'])],
-          'Bills: ${fmt(billT)}   Collected: ${fmt(setT)}   Refunds: ${fmt(retT)}   Live due: ${fmt(live < 0 ? 0 : live)}');
+      final bills = rows.where((r) => r['type'] == 'Bill').toList();
+      final billT = bills.fold<double>(0, (a, r) => a + _d(r['in']));
+      final paidT = bills.fold<double>(0, (a, r) => a + _d(r['cash']));
+      final dueT = bills.fold<double>(0, (a, r) => a + _d(r['due']));
+      final setT = rows.where((r) => '${r['type']}'.startsWith('Collection'))
+          .fold<double>(0, (a, r) => a + _d(r['set']));
+      final retT = rows.where((r) => r['type'] == 'Return (refund)')
+          .fold<double>(0, (a, r) => a + _d(r['set']));
+      final advT = rows.where((r) => r['type'] == 'Advance received')
+          .fold<double>(0, (a, r) => a + _d(r['in']));
+      final openAdvT = rows.where((r) => r['type'] == 'Advance received')
+          .fold<double>(0, (a, r) => a + _d(r['due']));
+      final returnAdjust = <String, double>{};
+      for (final r in await db.rawQuery(
+          'SELECT original_bill_no, SUM(COALESCE(due_adjust,0)) adj FROM direct_sell_returns GROUP BY 1')) {
+        returnAdjust[t(r['original_bill_no'])] = _d(r['adj']);
+      }
+      final backT = bills.fold<double>(0, (a, r) => a + (returnAdjust[t(r['ref'])] ?? 0));
+      final live = dueT - setT - backT;
+      return _table(rows, [(r) => t(r['d']), (r) => t(r['who']), (r) => t(r['type']), (r) => t(r['ref']),
+          (r) => t(r['ch']), (r) => mm(r['in']), (r) => mm(r['set']), (r) => mm(r['cash']), (r) => mm(r['due'])],
+          'Bills: ${fmt(billT)}   Paid at sale: ${fmt(paidT)}   Collection/advance settlement: ${fmt(setT)}   '
+          'Refunds: ${fmt(retT)}   Advances: ${fmt(advT)} (unused ${fmt(openAdvT)})   '
+          'Live due: ${fmt(live < 0 ? 0 : live)} BDT');
     },
   ),
 ];

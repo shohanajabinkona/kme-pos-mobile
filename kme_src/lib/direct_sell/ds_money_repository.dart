@@ -96,20 +96,33 @@ class DsMoneyRepository {
     return double.parse(total.toStringAsFixed(4));
   }
 
-  Future<void> _consumeAdvance(DatabaseExecutor ex, String phone, double amt) async {
+  /// Consume advances oldest-first for a collection. Apply to Bill supplies
+  /// [advanceId] so its validation and the actual update refer to the same
+  /// selected row, even when the client has several open advances.
+  Future<double> _consumeAdvance(DatabaseExecutor ex, String phone, double amt, {int? advanceId}) async {
     var left = amt;
-    final rows = await ex.rawQuery(
-        "SELECT id, amount, COALESCE(applied,0) ap FROM direct_sell_advances "
-        "WHERE customer_phone=? AND COALESCE(status,'Open')='Open' AND COALESCE(ds_recon_period,'')='' ORDER BY date, id", [phone]);
+    var used = 0.0;
+    final rows = advanceId == null
+        ? await ex.rawQuery(
+            "SELECT id, amount, COALESCE(applied,0) ap FROM direct_sell_advances "
+            "WHERE customer_phone=? AND COALESCE(status,'Open')='Open' AND COALESCE(ds_recon_period,'')='' ORDER BY date, id",
+            [phone])
+        : await ex.rawQuery(
+            "SELECT id, amount, COALESCE(applied,0) ap FROM direct_sell_advances "
+            "WHERE id=? AND customer_phone=? AND COALESCE(status,'Open')='Open' AND COALESCE(ds_recon_period,'')=''",
+            [advanceId, phone]);
     for (final r in rows) {
       if (left <= 0.004) break;
       final open = (r['amount'] as num).toDouble() - (r['ap'] as num).toDouble();
       final take = open < left ? open : left;
+      if (take <= 0.004) continue;
       final ap = (r['ap'] as num).toDouble() + take;
       final full = ap >= (r['amount'] as num).toDouble() - 0.004;
       await ex.update('direct_sell_advances', {'applied': ap, 'status': full ? 'Closed' : 'Open'}, where: 'id=?', whereArgs: [r['id']]);
-      left -= take;
+      left = double.parse((left - take).toStringAsFixed(4));
+      used = double.parse((used + take).toStringAsFixed(4));
     }
+    return used;
   }
 
   Future<double> _releaseAdvance(DatabaseExecutor ex, String phone, double amt) async {
@@ -199,7 +212,12 @@ class DsMoneyRepository {
       if (useAdvance && first.phone.isNotEmpty) {
         final open = await advanceOpenFor(first.phone, ex: txn);
         advUse = open < amt ? open : amt;
-        if (advUse > 0.004) await _consumeAdvance(txn, first.phone, advUse);
+        if (advUse > 0.004) {
+          final consumed = await _consumeAdvance(txn, first.phone, advUse);
+          if ((consumed - advUse).abs() > 0.004) {
+            throw 'অগ্রিম ব্যালেন্স যথেষ্ট নয়।';
+          }
+        }
       }
       id = await txn.insert('direct_sell_collections', {
         'date': dt,
@@ -328,11 +346,8 @@ class DsMoneyRepository {
       if (amount > limit + 0.005) {
         throw 'পরিমাণ ০ থেকে ${limit.toStringAsFixed(2)} এর মধ্যে হতে হবে।';
       }
-      final totalOpen = await advanceOpenFor(phone, ex: txn);
-      if (totalOpen < amount - 0.004) throw 'অগ্রিম ব্যালেন্স যথেষ্ট নয়।';
-      await _consumeAdvance(txn, phone, amount);
-      final remaining = await advanceOpenFor(phone, ex: txn);
-      if (totalOpen - remaining < amount - 0.004) throw 'অগ্রিম ব্যালেন্স যথেষ্ট নয়।';
+      final consumed = await _consumeAdvance(txn, phone, amount, advanceId: advanceId);
+      if ((consumed - amount).abs() > 0.004) throw 'অগ্রিম ব্যালেন্স যথেষ্ট নয়।';
       collectionId = await txn.insert('direct_sell_collections', {
         'date': dt,
         'bill_no': billNo,
