@@ -1,0 +1,35 @@
+name: QA - real form entries
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [ qa/** ]
+
+jobs:
+  qa:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+      - name: SQLite for desktop test runner
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - name: Create skeleton and drop in source
+        run: |
+          flutter create --platforms=android --org com.kmesoftware kme_pos_mobile
+          cp kme_src/pubspec.yaml kme_pos_mobile/pubspec.yaml
+          rm -rf kme_pos_mobile/assets kme_pos_mobile/lib kme_pos_mobile/test
+          cp -r kme_src/assets kme_pos_mobile/assets
+          cp -r kme_src/lib kme_pos_mobile/lib
+          cp -r kme_src/test kme_pos_mobile/test
+      - name: pub get
+        working-directory: kme_pos_mobile
+        run: flutter pub get
+      - name: Analyze (compile errors)
+        working-directory: kme_pos_mobile
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings 2>&1 | tee /tmp/analyze.txt; ! grep -E "^\s+error" /tmp/analyze.txt
+      - name: Real-entry form tests
+        working-directory: kme_pos_mobile
+        run: timeout 840 flutter test --reporter expanded --timeout 60s

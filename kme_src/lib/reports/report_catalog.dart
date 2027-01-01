@@ -1,0 +1,879 @@
+import 'package:flutter/widgets.dart';
+import 'package:sqflite/sqflite.dart';
+
+import '../direct_sell/direct_sell_reconciliation_screen.dart';
+import '../direct_sell/ds_channel.dart';
+import '../warranty/warranty_screen.dart';
+import 'reports_screen.dart';
+
+// ---------------------------------------------------------------------------
+// Reports Center catalog -- the 47 entries of the desktop "Reports Center".
+// Every report here is a read-only SQL query over the real schema. Each
+// SQL text is written as a raw ''' string passed to _q() so a script can
+// extract and check every one against assets/schema.sql.
+// ---------------------------------------------------------------------------
+
+typedef Rec = Map<String, Object?>;
+
+class RCol {
+  final String label;
+  final double width;
+  final bool right;
+  const RCol(this.label, this.width, {this.right = false});
+}
+
+class ReportData {
+  final List<List<String>> rows;
+  final String summary;
+  const ReportData(this.rows, [this.summary = '']);
+}
+
+typedef ReportRunner = Future<ReportData> Function(Database db, String from, String to);
+
+class ReportDef {
+  final String id;
+  final String group;
+  final String icon;
+  final String title;
+  final bool hasDate;
+  final bool locked;
+  final List<RCol> cols;
+  final ReportRunner? run;
+  final Widget Function()? open; // opens an existing mobile screen instead
+
+  const ReportDef({
+    required this.id,
+    required this.group,
+    required this.icon,
+    required this.title,
+    this.hasDate = true,
+    this.locked = false,
+    this.cols = const [],
+    this.run,
+    this.open,
+  });
+}
+
+// ----------------------------- helpers -------------------------------------
+
+String _q(String sql) => sql;
+
+double _d(Object? v) => v is num ? v.toDouble() : (double.tryParse('${v ?? ''}') ?? 0);
+
+String fmt(Object? v, [int dp = 2]) {
+  final x = _d(v);
+  final neg = x < 0;
+  final s = x.abs().toStringAsFixed(dp);
+  final parts = s.split('.');
+  final ip = parts[0];
+  final b = StringBuffer();
+  for (var i = 0; i < ip.length; i++) {
+    if (i > 0 && (ip.length - i) % 3 == 0) b.write(',');
+    b.write(ip[i]);
+  }
+  return '${neg ? '-' : ''}$b${dp > 0 ? '.${parts[1]}' : ''}';
+}
+
+String qty(Object? v) {
+  final x = _d(v);
+  return x == x.truncateToDouble() ? x.toStringAsFixed(0) : x.toStringAsFixed(2);
+}
+
+String t(Object? v) => v == null ? '' : '$v';
+
+String d10(Object? v) {
+  final s = t(v);
+  return s.length >= 10 ? s.substring(0, 10) : s;
+}
+
+typedef Cell = String Function(Rec r);
+
+ReportData _table(List<Rec> rows, List<Cell> cells, [String summary = '']) =>
+    ReportData([for (final r in rows) [for (final c in cells) c(r)]], summary);
+
+Cell _k(String key) => (r) => t(r[key]);
+Cell _m(String key) => (r) => fmt(r[key]);
+Cell _n(String key) => (r) => qty(r[key]);
+Cell _dt(String key) => (r) => d10(r[key]);
+
+double _sum(List<Rec> rows, String key) => rows.fold(0.0, (a, r) => a + _d(r[key]));
+
+
+ReportRunner _simple(String sql, List<Cell> cells, {int dateParams = 2, String Function(List<Rec>)? summary}) {
+  return (db, f, to) async {
+    final args = dateParams == 2 ? [f, to] : <Object?>[];
+    final rows = await db.rawQuery(sql, args);
+    return _table(rows, cells, summary == null ? '${rows.length} rows' : summary(rows));
+  };
+}
+
+String _today() => DateTime.now().toIso8601String().substring(0, 10);
+
+int _daysLeft(String end) {
+  final e = DateTime.tryParse(end.length >= 10 ? end.substring(0, 10) : end);
+  if (e == null) return 0;
+  final n = DateTime.now();
+  return e.difference(DateTime(n.year, n.month, n.day)).inDays;
+}
+
+// ----------------------------- catalog -------------------------------------
+
+final List<ReportDef> reportCatalog = [
+  // ---- Sales & purchase ----
+  ReportDef(
+    id: 'dashboard', group: 'Overview', icon: '📊', title: 'Dashboard', hasDate: false,
+    open: () => const ReportsScreen(),
+  ),
+  ReportDef(
+    id: 'sales', group: 'Sales & Purchase', icon: '🧾', title: 'Total Sales Report',
+    cols: const [
+      RCol('Bill No', 110), RCol('Date', 90), RCol('Customer', 140), RCol('Phone', 100),
+      RCol('Net Bill', 90, right: true), RCol('Paid', 90, right: true), RCol('Due', 90, right: true), RCol('Payment', 80),
+    ],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT bill_no, substr(date,1,10) AS d, customer_name, customer_phone, total, paid_amount, due_amount,
+               payment_method, status
+        FROM sales
+        WHERE COALESCE(sale_mode,'STOCK_SELL')='STOCK_SELL' AND substr(date,1,10) BETWEEN ? AND ?
+        ORDER BY date DESC, id DESC'''), [f, to]);
+      final ok = rows.where((r) => t(r['status']) != 'Cancelled').toList();
+      return _table(rows, [_k('bill_no'), _k('d'), _k('customer_name'), _k('customer_phone'), _m('total'), _m('paid_amount'), _m('due_amount'), _k('payment_method')],
+          'Bills: ${ok.length}   Net: ${fmt(_sum(ok, 'total'))}   Paid: ${fmt(_sum(ok, 'paid_amount'))}   Due: ${fmt(_sum(ok, 'due_amount'))}');
+    },
+  ),
+  ReportDef(
+    id: 'purchase', group: 'Sales & Purchase', icon: '📥', title: 'Purchase Report',
+    cols: const [
+      RCol('Date', 90), RCol('Code', 80), RCol('Item', 170), RCol('Vendor', 130),
+      RCol('Rate', 80, right: true), RCol('Qty', 60, right: true), RCol('Total', 90, right: true), RCol('GRN', 100),
+    ],
+    run: _simple(_q(r'''
+        SELECT substr(date,1,10) AS d, code, name, vendor_name, purchase_price, qty, total, grn_no
+        FROM purchases WHERE substr(date,1,10) BETWEEN ? AND ? ORDER BY date DESC, id DESC'''),
+        [_k('d'), _k('code'), _k('name'), _k('vendor_name'), _m('purchase_price'), _n('qty'), _m('total'), _k('grn_no')],
+        summary: (r) => 'Lines: ${r.length}   Total: ${fmt(_sum(r, 'total'))}'),
+  ),
+  ReportDef(
+    id: 'grn_register', group: 'Sales & Purchase', icon: '🧾', title: 'GRN Register (Purchase)',
+    cols: const [
+      RCol('GRN No', 110), RCol('Date', 90), RCol('Vendor', 140), RCol('Invoice', 90),
+      RCol('Total', 90, right: true), RCol('Paid', 90, right: true), RCol('Due', 90, right: true), RCol('Status', 70), RCol('Source', 70),
+    ],
+    run: _simple(_q(r'''
+        SELECT grn_no, substr(date,1,10) AS d, vendor_name, invoice_no, total, paid_amount, due_amount, status, source
+        FROM grn_header WHERE substr(date,1,10) BETWEEN ? AND ? ORDER BY date DESC, id DESC'''),
+        [_k('grn_no'), _k('d'), _k('vendor_name'), _k('invoice_no'), _m('total'), _m('paid_amount'), _m('due_amount'), _k('status'), _k('source')],
+        summary: (r) => 'GRNs: ${r.length}   Total: ${fmt(_sum(r, 'total'))}   Paid: ${fmt(_sum(r, 'paid_amount'))}   Due: ${fmt(_sum(r, 'due_amount'))}'),
+  ),
+  ReportDef(
+    id: 'grn_payments', group: 'Sales & Purchase', icon: '💵', title: 'GRN-wise Vendor Payment',
+    cols: const [
+      RCol('Date', 90), RCol('GRN No', 110), RCol('Amount', 90, right: true), RCol('Method', 80), RCol('Reference', 110), RCol('Note', 140),
+    ],
+    run: _simple(_q(r'''
+        SELECT substr(date,1,10) AS d, grn_no, amount, method, reference, note
+        FROM grn_payments WHERE substr(date,1,10) BETWEEN ? AND ? ORDER BY date DESC, id DESC'''),
+        [_k('d'), _k('grn_no'), _m('amount'), _k('method'), _k('reference'), _k('note')],
+        summary: (r) => 'Payments: ${r.length}   Paid: ${fmt(_sum(r, 'amount'))}'),
+  ),
+  ReportDef(
+    id: 'grn_outstanding', group: 'Sales & Purchase', icon: '⚠️', title: 'GRN Outstanding Payable', hasDate: false,
+    cols: const [
+      RCol('GRN No', 110), RCol('Date', 90), RCol('Vendor', 150),
+      RCol('Total', 90, right: true), RCol('Paid', 90, right: true), RCol('Due', 90, right: true),
+    ],
+    run: _simple(_q(r'''
+        SELECT grn_no, substr(date,1,10) AS d, vendor_name, total, paid_amount, due_amount
+        FROM grn_header WHERE due_amount>0.005 AND UPPER(COALESCE(status,'')) NOT IN ('CANCELLED','VOID')
+        ORDER BY date, id'''),
+        [_k('grn_no'), _k('d'), _k('vendor_name'), _m('total'), _m('paid_amount'), _m('due_amount')],
+        dateParams: 0,
+        summary: (r) => 'Open GRNs: ${r.length}   Payable: ${fmt(_sum(r, 'due_amount'))}'),
+  ),
+  ReportDef(
+    id: 'collection', group: 'Sales & Purchase', icon: '💰', title: 'Collection / Payment',
+    cols: const [
+      RCol('Date', 90), RCol('Type', 120), RCol('Ref', 110), RCol('Party', 140), RCol('Amount', 100, right: true), RCol('Method', 80),
+    ],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT d, kind, ref, party, amount, method FROM (
+          SELECT substr(date,1,10) AS d, 'Sale collection' AS kind, bill_no AS ref, customer_name AS party,
+                 paid_amount AS amount, payment_method AS method
+            FROM sales WHERE COALESCE(sale_mode,'STOCK_SELL')='STOCK_SELL' AND COALESCE(status,'Completed')!='Cancelled' AND paid_amount>0
+          UNION ALL
+          SELECT substr(date,1,10), 'Due collection', receipt_no, customer_name, amount_paid, payment_method
+            FROM customer_due_collections
+          UNION ALL
+          SELECT substr(date,1,10), 'Vendor payment (GRN)', grn_no, '', -amount, method FROM grn_payments
+          UNION ALL
+          SELECT substr(p.date,1,10), 'Expense payment', COALESCE(e.voucher_no,''), COALESCE(e.payee,''), -p.amount, p.method
+            FROM expense_payments p LEFT JOIN expenses e ON e.id=p.expense_id
+        ) WHERE d BETWEEN ? AND ? ORDER BY d DESC'''), [f, to]);
+      var inn = 0.0, out = 0.0;
+      for (final r in rows) {
+        final a = _d(r['amount']);
+        if (a >= 0) { inn += a; } else { out += -a; }
+      }
+      return _table(rows, [_k('d'), _k('kind'), _k('ref'), _k('party'), _m('amount'), _k('method')],
+          'In: ${fmt(inn)}   Out: ${fmt(out)}   Net: ${fmt(inn - out)}');
+    },
+  ),
+  ReportDef(
+    id: 'sales_returns', group: 'Sales & Purchase', icon: '↩', title: 'Sales Return / Refund Report',
+    cols: const [
+      RCol('Return No', 130), RCol('Date', 90), RCol('Original Invoice', 120), RCol('Customer', 140),
+      RCol('Cash Refund', 100, right: true), RCol('Due Adjust', 100, right: true), RCol('Store Credit', 100, right: true), RCol('Mode', 90),
+    ],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT return_no, substr(date,1,10) AS d, original_bill_no, customer_name, refund_amount, adjust_due_amount, store_credit_amount, refund_mode
+        FROM sales_returns WHERE substr(date,1,10) BETWEEN ? AND ? ORDER BY id DESC LIMIT 2000'''), [f, to]);
+      final tot = _sum(rows, 'refund_amount') + _sum(rows, 'adjust_due_amount') + _sum(rows, 'store_credit_amount');
+      return _table(rows, [_k('return_no'), _k('d'), _k('original_bill_no'), _k('customer_name'), _m('refund_amount'), _m('adjust_due_amount'), _m('store_credit_amount'), _k('refund_mode')],
+          'Returns: ${rows.length}   Total impact: ${fmt(tot)}');
+    },
+  ),
+  ReportDef(
+    id: 'due_collections', group: 'Sales & Purchase', icon: '💳', title: 'Due Collection & Due Discount Report',
+    cols: const [
+      RCol('Date', 90), RCol('Receipt', 150), RCol('Customer', 140), RCol('Phone', 100),
+      RCol('Collected', 100, right: true), RCol('Due Discount', 100, right: true), RCol('Method', 80), RCol('Note', 150),
+    ],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT substr(date,1,10) AS d, receipt_no, customer_name, customer_phone, amount_paid, COALESCE(due_discount,0) AS due_discount, payment_method, COALESCE(notes,'') AS notes
+        FROM customer_due_collections WHERE substr(date,1,10) BETWEEN ? AND ? ORDER BY id DESC LIMIT 2000'''), [f, to]);
+      return _table(rows, [_k('d'), _k('receipt_no'), _k('customer_name'), _k('customer_phone'), _m('amount_paid'), _m('due_discount'), _k('payment_method'), _k('notes')],
+          'Rows: ${rows.length}   Collected: ${fmt(_sum(rows, 'amount_paid'))}   Discount: ${fmt(_sum(rows, 'due_discount'))}');
+    },
+  ),
+  ReportDef(
+    id: 'txn_ledger', group: 'Documents & Logs', icon: '📜', title: 'Transaction Ledger / Audit Breakdown',
+    cols: const [
+      RCol('Time', 130), RCol('Type', 120), RCol('Ref', 130), RCol('Customer/Vendor', 130), RCol('Phone', 100),
+      RCol('Debit', 90, right: true), RCol('Credit', 90, right: true), RCol('Due Δ', 90, right: true), RCol('Due Disc.', 90, right: true),
+      RCol('Balance', 90, right: true), RCol('Method', 80), RCol('Note', 160),
+    ],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT substr(ts,1,19) AS ts, entry_type, ref_no, party_name, party_phone, debit, credit, due_delta, due_discount, balance_after, method, note
+        FROM transaction_ledger WHERE substr(ts,1,10) BETWEEN ? AND ? ORDER BY id DESC LIMIT 2000'''), [f, to]);
+      return _table(rows, [_k('ts'), _k('entry_type'), _k('ref_no'), _k('party_name'), _k('party_phone'), _m('debit'), _m('credit'), _m('due_delta'), _m('due_discount'), _m('balance_after'), _k('method'), _k('note')],
+          '${rows.length} ledger entries (immutable audit trail)');
+    },
+  ),
+  ReportDef(
+    id: 'client_due', group: 'Sales & Purchase', icon: '💳', title: 'Client Due Statement (invoice-wise)', hasDate: false,
+    cols: const [
+      RCol('Bill No', 110), RCol('Date', 90), RCol('Customer', 150), RCol('Phone', 100),
+      RCol('Net Bill', 90, right: true), RCol('Paid', 90, right: true), RCol('Due', 90, right: true),
+    ],
+    run: _simple(_q(r'''
+        SELECT bill_no, substr(date,1,10) AS d, customer_name, customer_phone, total, paid_amount, due_amount
+        FROM sales WHERE COALESCE(sale_mode,'STOCK_SELL')='STOCK_SELL' AND due_amount>0.005 AND COALESCE(status,'Completed')!='Cancelled' ORDER BY customer_name, date'''),
+        [_k('bill_no'), _k('d'), _k('customer_name'), _k('customer_phone'), _m('total'), _m('paid_amount'), _m('due_amount')],
+        dateParams: 0,
+        summary: (r) => 'Invoices: ${r.length}   Total due: ${fmt(_sum(r, 'due_amount'))}'),
+  ),
+
+  // ---- Expense ----
+  ReportDef(
+    id: 'exp_register', group: 'Expense', icon: '💸', title: 'Expense Register (voucher-wise)',
+    cols: const [
+      RCol('Voucher', 100), RCol('Date', 90), RCol('Category', 120), RCol('Payee', 120),
+      RCol('Amount', 90, right: true), RCol('Paid', 90, right: true), RCol('Due', 90, right: true), RCol('Method', 80), RCol('Description', 160),
+    ],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT voucher_no, substr(date,1,10) AS d, category, payee, amount, paid_amount, amount-paid_amount AS due,
+               payment_method, description
+        FROM expenses WHERE COALESCE(voided,0)=0 AND substr(date,1,10) BETWEEN ? AND ?
+        ORDER BY date DESC, id DESC'''), [f, to]);
+      return _table(rows, [_k('voucher_no'), _k('d'), _k('category'), _k('payee'), _m('amount'), _m('paid_amount'), _m('due'), _k('payment_method'), _k('description')],
+          'Vouchers: ${rows.length}   Amount: ${fmt(_sum(rows, 'amount'))}   Paid: ${fmt(_sum(rows, 'paid_amount'))}   Due: ${fmt(_sum(rows, 'due'))}');
+    },
+  ),
+  ReportDef(
+    id: 'exp_category', group: 'Expense', icon: '💸', title: 'Expense Category Summary + Budget vs Actual',
+    cols: const [
+      RCol('Category', 150), RCol('Vouchers', 70, right: true), RCol('Actual', 100, right: true),
+      RCol('Monthly Budget', 110, right: true), RCol('Budget - Actual', 110, right: true),
+    ],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT e.category AS category, COUNT(*) AS cnt, SUM(e.amount) AS actual, COALESCE(MAX(c.monthly_budget),0) AS budget,
+               COALESCE(MAX(c.monthly_budget),0)-SUM(e.amount) AS diff
+        FROM expenses e LEFT JOIN expense_categories c ON c.name=e.category
+        WHERE COALESCE(e.voided,0)=0 AND substr(e.date,1,10) BETWEEN ? AND ?
+        GROUP BY e.category ORDER BY actual DESC'''), [f, to]);
+      return _table(rows, [_k('category'), _n('cnt'), _m('actual'), _m('budget'), _m('diff')],
+          'Total expense: ${fmt(_sum(rows, 'actual'))}   (budget is per month)');
+    },
+  ),
+  ReportDef(
+    id: 'exp_monthly', group: 'Expense', icon: '💸', title: 'Expense Monthly Trend',
+    cols: const [RCol('Month', 90), RCol('Vouchers', 80, right: true), RCol('Amount', 110, right: true), RCol('Paid', 110, right: true), RCol('Due', 110, right: true)],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT substr(date,1,7) AS m, COUNT(*) AS cnt, SUM(amount) AS amount, SUM(paid_amount) AS paid, SUM(amount-paid_amount) AS due
+        FROM expenses WHERE COALESCE(voided,0)=0 AND substr(date,1,10) BETWEEN ? AND ?
+        GROUP BY m ORDER BY m DESC'''), [f, to]);
+      return _table(rows, [_k('m'), _n('cnt'), _m('amount'), _m('paid'), _m('due')], 'Total: ${fmt(_sum(rows, 'amount'))}');
+    },
+  ),
+  ReportDef(
+    id: 'exp_payee', group: 'Expense', icon: '💸', title: 'Expense Payee / Vendor Summary',
+    cols: const [RCol('Payee', 170), RCol('Vouchers', 80, right: true), RCol('Amount', 110, right: true), RCol('Paid', 110, right: true), RCol('Due', 110, right: true)],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT COALESCE(NULLIF(payee,''),'(no payee)') AS payee, COUNT(*) AS cnt, SUM(amount) AS amount, SUM(paid_amount) AS paid,
+               SUM(amount-paid_amount) AS due
+        FROM expenses WHERE COALESCE(voided,0)=0 AND substr(date,1,10) BETWEEN ? AND ?
+        GROUP BY 1 ORDER BY amount DESC'''), [f, to]);
+      return _table(rows, [_k('payee'), _n('cnt'), _m('amount'), _m('paid'), _m('due')], 'Total: ${fmt(_sum(rows, 'amount'))}');
+    },
+  ),
+  ReportDef(
+    id: 'exp_method', group: 'Expense', icon: '💸', title: 'Expense Payment-Method (cash-out) Summary',
+    cols: const [RCol('Method', 140), RCol('Payments', 80, right: true), RCol('Cash-out', 120, right: true)],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT COALESCE(NULLIF(p.method,''),'(none)') AS method, COUNT(*) AS cnt, SUM(p.amount) AS amount
+        FROM expense_payments p WHERE substr(p.date,1,10) BETWEEN ? AND ?
+        GROUP BY 1 ORDER BY amount DESC'''), [f, to]);
+      return _table(rows, [_k('method'), _n('cnt'), _m('amount')], 'Total cash-out: ${fmt(_sum(rows, 'amount'))}');
+    },
+  ),
+  ReportDef(
+    id: 'exp_payable', group: 'Expense', icon: '💸', title: 'Expense Payable (Due) Statement', hasDate: false,
+    cols: const [
+      RCol('Voucher', 100), RCol('Date', 90), RCol('Category', 120), RCol('Payee', 130),
+      RCol('Amount', 90, right: true), RCol('Paid', 90, right: true), RCol('Due', 90, right: true),
+    ],
+    run: _simple(_q(r'''
+        SELECT voucher_no, substr(date,1,10) AS d, category, payee, amount, paid_amount, amount-paid_amount AS due
+        FROM expenses WHERE COALESCE(voided,0)=0 AND amount-paid_amount>0.005 ORDER BY date, id'''),
+        [_k('voucher_no'), _k('d'), _k('category'), _k('payee'), _m('amount'), _m('paid_amount'), _m('due')],
+        dateParams: 0,
+        summary: (r) => 'Unpaid vouchers: ${r.length}   Payable: ${fmt(_sum(r, 'due'))}'),
+  ),
+  ReportDef(
+    id: 'exp_payments', group: 'Expense', icon: '💸', title: 'Expense Payments Ledger (cash-out audit)',
+    cols: const [
+      RCol('Date', 90), RCol('Voucher', 100), RCol('Payee', 130), RCol('Amount', 90, right: true), RCol('Method', 80), RCol('Ref', 100), RCol('Notes', 140),
+    ],
+    run: _simple(_q(r'''
+        SELECT substr(p.date,1,10) AS d, e.voucher_no AS voucher_no, e.payee AS payee, p.amount AS amount, p.method AS method,
+               p.ref AS ref, p.notes AS notes
+        FROM expense_payments p LEFT JOIN expenses e ON e.id=p.expense_id
+        WHERE substr(p.date,1,10) BETWEEN ? AND ? ORDER BY p.date DESC, p.id DESC'''),
+        [_k('d'), _k('voucher_no'), _k('payee'), _m('amount'), _k('method'), _k('ref'), _k('notes')],
+        summary: (r) => 'Payments: ${r.length}   Total: ${fmt(_sum(r, 'amount'))}'),
+  ),
+
+  // ---- Stock & profit ----
+  ReportDef(
+    id: 'item_profit', group: 'Stock & Profit', icon: '📈', title: 'Item wise Profit',
+    cols: const [
+      RCol('Code', 80), RCol('Item', 190), RCol('Qty', 60, right: true), RCol('Net Sales', 100, right: true),
+      RCol('FIFO Cost', 100, right: true), RCol('Profit', 100, right: true), RCol('Margin', 70, right: true),
+    ],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT sd.product_id AS code, sd.name AS name, SUM(sd.qty) AS qty,
+               SUM(sd.line_total * (1 - CASE WHEN s.total>0 THEN COALESCE(s.vat_amount,0)/s.total ELSE 0 END)) AS sales,
+               SUM(sd.qty*sd.cost_price) AS cost
+        FROM sales_details sd JOIN sales s ON s.id=sd.sale_id
+        WHERE COALESCE(s.sale_mode,'STOCK_SELL')='STOCK_SELL' AND COALESCE(s.status,'Completed')!='Cancelled'
+          AND substr(s.date,1,10) BETWEEN ? AND ?
+        GROUP BY sd.product_id, sd.name ORDER BY sales DESC'''), [f, to]);
+      final sales = _sum(rows, 'sales'), cost = _sum(rows, 'cost');
+      return ReportData([
+        for (final r in rows)
+          [
+            t(r['code']), t(r['name']), qty(r['qty']), fmt(r['sales']), fmt(r['cost']), fmt(_d(r['sales']) - _d(r['cost'])),
+            _d(r['sales']) == 0 ? '0.0%' : '${((_d(r['sales']) - _d(r['cost'])) / _d(r['sales']) * 100).toStringAsFixed(1)}%',
+          ]
+      ], 'Net sales: ${fmt(sales)}   Cost: ${fmt(cost)}   Profit: ${fmt(sales - cost)}');
+    },
+  ),
+  ReportDef(
+    id: 'stock_valuation', group: 'Stock & Profit', icon: '📦', title: 'Stock Valuation', hasDate: false,
+    cols: const [
+      RCol('Code', 80), RCol('Item', 190), RCol('Stock', 60, right: true), RCol('Cost', 80, right: true), RCol('Sell', 80, right: true),
+      RCol('Cost Value', 100, right: true), RCol('Sell Value', 100, right: true),
+    ],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT code, name, stock, purchase_price, price, stock*purchase_price AS cv, stock*price AS sv
+        FROM products WHERE COALESCE(is_active,1)=1 AND COALESCE(item_type,'')!='Service' AND stock>0
+        ORDER BY cv DESC'''));
+      return _table(rows, [_k('code'), _k('name'), _n('stock'), _m('purchase_price'), _m('price'), _m('cv'), _m('sv')],
+          'Items: ${rows.length}   Cost value: ${fmt(_sum(rows, 'cv'))}   Sell value: ${fmt(_sum(rows, 'sv'))}');
+    },
+  ),
+  ReportDef(
+    id: 'low_stock', group: 'Stock & Profit', icon: '🔻', title: 'Low Stock List', hasDate: false,
+    cols: const [RCol('Code', 80), RCol('Item', 200), RCol('Stock', 70, right: true), RCol('Reorder', 70, right: true), RCol('Cost', 80, right: true)],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT code, name, stock, COALESCE(reorder_level,0) AS reorder_level, purchase_price
+        FROM products WHERE COALESCE(is_active,1)=1 AND COALESCE(item_type,'')!='Service'
+          AND stock <= CASE WHEN COALESCE(reorder_level,0)>0 THEN reorder_level ELSE 5 END
+        ORDER BY stock, name'''));
+      return _table(rows, [_k('code'), _k('name'), _n('stock'), _n('reorder_level'), _m('purchase_price')], 'Low items: ${rows.length}');
+    },
+  ),
+  ReportDef(
+    id: 'price_history', group: 'Stock & Profit', icon: '🏷️', title: 'Price History',
+    cols: const [
+      RCol('Date', 90), RCol('Code', 80), RCol('Old Buy', 80, right: true), RCol('New Buy', 80, right: true),
+      RCol('Old Sell', 80, right: true), RCol('New Sell', 80, right: true), RCol('Note', 140),
+    ],
+    run: _simple(_q(r'''
+        SELECT substr(date,1,10) AS d, code, old_buy, new_buy, old_sell, new_sell, note
+        FROM price_history WHERE substr(date,1,10) BETWEEN ? AND ? ORDER BY date DESC, id DESC'''),
+        [_k('d'), _k('code'), _m('old_buy'), _m('new_buy'), _m('old_sell'), _m('new_sell'), _k('note')]),
+  ),
+
+  // ---- Day close / accounts ----
+  ReportDef(
+    id: 'day_close', group: 'Day Close & Accounts', icon: '📅', title: 'Day Close / Cash',
+    cols: const [
+      RCol('Day', 90), RCol('Track', 70), RCol('Status', 80), RCol('Closed At', 140), RCol('By', 80),
+      RCol('Cash Variance', 100, right: true), RCol('Override Reason', 160),
+    ],
+    run: _simple(_q(r'''
+        SELECT day_key, track, status, closed_at, closed_by, cash_variance, override_reason
+        FROM day_closes WHERE day_key BETWEEN ? AND ? ORDER BY day_key DESC, id DESC'''),
+        [_k('day_key'), _k('track'), _k('status'), _k('closed_at'), _k('closed_by'), _m('cash_variance'), _k('override_reason')]),
+  ),
+  ReportDef(
+    id: 'eod_summary', group: 'Day Close & Accounts', icon: '🌙', title: 'EOD Close Summary (day-wise)',
+    cols: const [
+      RCol('Date', 90), RCol('Bills', 60, right: true), RCol('Sales', 100, right: true), RCol('Collected', 100, right: true),
+      RCol('Expense', 100, right: true), RCol('Net Cash', 100, right: true),
+    ],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT d, SUM(bills) AS bills, SUM(sales) AS sales, SUM(coll) AS coll, SUM(exp) AS exp, SUM(coll)-SUM(exp) AS net FROM (
+          SELECT substr(date,1,10) AS d, 1 AS bills, total AS sales, paid_amount AS coll, 0 AS exp
+            FROM sales WHERE COALESCE(sale_mode,'STOCK_SELL')='STOCK_SELL' AND COALESCE(status,'Completed')!='Cancelled'
+          UNION ALL SELECT substr(date,1,10), 0, 0, amount_paid, 0 FROM customer_due_collections
+          UNION ALL SELECT substr(date,1,10), 0, 0, 0, amount FROM expenses WHERE COALESCE(voided,0)=0
+        ) WHERE d BETWEEN ? AND ? GROUP BY d ORDER BY d DESC'''), [f, to]);
+      return _table(rows, [_k('d'), _n('bills'), _m('sales'), _m('coll'), _m('exp'), _m('net')],
+          'Days: ${rows.length}   Sales: ${fmt(_sum(rows, 'sales'))}   Collected: ${fmt(_sum(rows, 'coll'))}   Expense: ${fmt(_sum(rows, 'exp'))}');
+    },
+  ),
+  ReportDef(
+    id: 'eod_fixlog', group: 'Day Close & Accounts', icon: '🌙', title: 'EOD Fix Log (AUTO_RECONCILE)',
+    cols: const [RCol('Created', 140), RCol('Day', 90), RCol('Track', 70), RCol('Rule', 120), RCol('Target', 110), RCol('Detail', 200), RCol('Source', 80)],
+    run: _simple(_q(r'''
+        SELECT created_at, day_key, track, rule, target, detail, source
+        FROM eod_fix_logs WHERE substr(created_at,1,10) BETWEEN ? AND ? ORDER BY id DESC'''),
+        [_k('created_at'), _k('day_key'), _k('track'), _k('rule'), _k('target'), _k('detail'), _k('source')]),
+  ),
+  ReportDef(
+    id: 'daily_income', group: 'Day Close & Accounts', icon: '📋', title: 'Daily Income Statement',
+    cols: const [
+      RCol('Date', 90), RCol('Sales', 100, right: true), RCol('Cost of Goods', 110, right: true), RCol('Gross Profit', 100, right: true),
+      RCol('Expense', 100, right: true), RCol('Net Profit', 100, right: true),
+    ],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT d, SUM(s) AS s, SUM(c) AS c, SUM(e) AS e FROM (
+          SELECT substr(date,1,10) AS d, total AS s, 0 AS c, 0 AS e FROM sales
+            WHERE COALESCE(sale_mode,'STOCK_SELL')='STOCK_SELL' AND COALESCE(status,'Completed')!='Cancelled'
+          UNION ALL SELECT substr(s.date,1,10), 0, sd.qty*sd.cost_price, 0 FROM sales_details sd JOIN sales s ON s.id=sd.sale_id
+            WHERE COALESCE(s.sale_mode,'STOCK_SELL')='STOCK_SELL' AND COALESCE(s.status,'Completed')!='Cancelled'
+          UNION ALL SELECT substr(date,1,10), 0, 0, amount FROM expenses WHERE COALESCE(voided,0)=0
+        ) WHERE d BETWEEN ? AND ? GROUP BY d ORDER BY d DESC'''), [f, to]);
+      final out = [
+        for (final r in rows)
+          [
+            t(r['d']), fmt(r['s']), fmt(r['c']), fmt(_d(r['s']) - _d(r['c'])), fmt(r['e']),
+            fmt(_d(r['s']) - _d(r['c']) - _d(r['e'])),
+          ]
+      ];
+      final s = _sum(rows, 's'), c = _sum(rows, 'c'), e = _sum(rows, 'e');
+      return ReportData(out, 'Sales: ${fmt(s)}   COGS: ${fmt(c)}   Expense: ${fmt(e)}   Net: ${fmt(s - c - e)}');
+    },
+  ),
+  ReportDef(
+    id: 'pnl', group: 'Day Close & Accounts', icon: '💹', title: 'Profit & Loss (P&L)',
+    cols: const [RCol('Line', 220), RCol('Amount', 130, right: true)],
+    run: (db, f, to) async {
+      Future<double> one(String sql) async {
+        final r = await db.rawQuery(sql, [f, to]);
+        return r.isEmpty ? 0 : _d(r.first.values.first);
+      }
+
+      final sales = await one(_q(r'''
+        SELECT COALESCE(SUM(total),0) FROM sales WHERE COALESCE(sale_mode,'STOCK_SELL')='STOCK_SELL'
+          AND COALESCE(status,'Completed')!='Cancelled' AND substr(date,1,10) BETWEEN ? AND ?'''));
+      final returns = await one(_q(r'''
+        SELECT COALESCE(SUM(subtotal),0) FROM sales_returns WHERE substr(date,1,10) BETWEEN ? AND ?'''));
+      final cogs = await one(_q(r'''
+        SELECT COALESCE(SUM(sd.qty*sd.cost_price),0) FROM sales_details sd JOIN sales s ON s.id=sd.sale_id
+        WHERE COALESCE(s.sale_mode,'STOCK_SELL')='STOCK_SELL' AND COALESCE(s.status,'Completed')!='Cancelled'
+          AND substr(s.date,1,10) BETWEEN ? AND ?'''));
+      final exp = await one(_q(r'''
+        SELECT COALESCE(SUM(amount),0) FROM expenses WHERE COALESCE(voided,0)=0 AND substr(date,1,10) BETWEEN ? AND ?'''));
+      final net = sales - returns;
+      final gross = net - cogs;
+      return ReportData([
+        ['Sales (net of discount)', fmt(sales)],
+        ['Less: Sales returns', fmt(-returns)],
+        ['Net sales', fmt(net)],
+        ['Less: Cost of goods sold', fmt(-cogs)],
+        ['Gross profit', fmt(gross)],
+        ['Less: Expenses', fmt(-exp)],
+        ['NET PROFIT / (LOSS)', fmt(gross - exp)],
+      ], 'Period $f to $to');
+    },
+  ),
+  ReportDef(
+    id: 'balance_sheet', group: 'Day Close & Accounts', icon: '⚖️', title: 'Balance Sheet (GL, as of To date)',
+    cols: const [RCol('Code', 70), RCol('Account', 190), RCol('Class', 90), RCol('Debit', 100, right: true), RCol('Credit', 100, right: true), RCol('Balance', 110, right: true)],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT a.code AS code, a.name AS name, a.aclass AS aclass, a.normal AS normal,
+               COALESCE(SUM(l.debit),0) AS dr, COALESCE(SUM(l.credit),0) AS cr
+        FROM kme_gl_accounts a
+        LEFT JOIN kme_gl_line l ON l.account_code=a.code
+          AND l.journal_id IN (SELECT id FROM kme_gl_journal WHERE status IN ('POSTED','REVERSED') AND jdate<=?)
+        GROUP BY a.code, a.name, a.aclass, a.normal ORDER BY a.code'''), [to]);
+      var assets = 0.0, liab = 0.0, eq = 0.0, inc = 0.0, ex = 0.0;
+      final out = <List<String>>[];
+      for (final r in rows) {
+        final dr = _d(r['dr']), cr = _d(r['cr']);
+        if (dr == 0 && cr == 0) continue;
+        final bal = t(r['normal']) == 'CR' ? cr - dr : dr - cr;
+        switch (t(r['aclass'])) {
+          case 'ASSET': assets += bal;
+          case 'LIABILITY': liab += bal;
+          case 'EQUITY': eq += bal;
+          case 'INCOME': inc += bal;
+          case 'EXPENSE': ex += bal;
+          default: break;
+        }
+        out.add([t(r['code']), t(r['name']), t(r['aclass']), fmt(dr), fmt(cr), fmt(bal)]);
+      }
+      final profit = inc - ex;
+      return ReportData(out, 'Assets: ${fmt(assets)}   Liabilities: ${fmt(liab)}   Equity: ${fmt(eq)}   Profit to date: ${fmt(profit)}');
+    },
+  ),
+  ReportDef(
+    id: 'cash_bank', group: 'Day Close & Accounts', icon: '🏦', title: 'Cash & Bank Ledger',
+    cols: const [
+      RCol('Date', 90), RCol('Source', 90), RCol('Ref', 110), RCol('Account', 140),
+      RCol('Debit', 90, right: true), RCol('Credit', 90, right: true), RCol('Memo', 160),
+    ],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT j.jdate AS d, j.src_type AS src, j.src_no AS ref, a.name AS account, l.debit AS debit, l.credit AS credit, l.memo AS memo
+        FROM kme_gl_line l JOIN kme_gl_journal j ON j.id=l.journal_id JOIN kme_gl_accounts a ON a.code=l.account_code
+        WHERE (LOWER(a.name) LIKE '%cash%' OR LOWER(a.name) LIKE '%bank%') AND j.status IN ('POSTED','REVERSED')
+          AND substr(j.jdate,1,10) BETWEEN ? AND ?
+        ORDER BY j.jdate DESC, j.id DESC'''), [f, to]);
+      return _table(rows, [_dt('d'), _k('src'), _k('ref'), _k('account'), _m('debit'), _m('credit'), _k('memo')],
+          'In (debit): ${fmt(_sum(rows, 'debit'))}   Out (credit): ${fmt(_sum(rows, 'credit'))}');
+    },
+  ),
+
+  // ---- Documents, serials, logs ----
+  ReportDef(
+    id: 'quotations', group: 'Documents & Logs', icon: '📄', title: 'Quotations / Estimate',
+    cols: const [
+      RCol('Quote No', 110), RCol('Date', 90), RCol('Valid Until', 90), RCol('Customer', 140),
+      RCol('Total', 100, right: true), RCol('Status', 80), RCol('Bill No', 100),
+    ],
+    run: _simple(_q(r'''
+        SELECT quote_no, substr(date,1,10) AS d, valid_until, customer_name, total, status, converted_bill_no
+        FROM quotations WHERE substr(date,1,10) BETWEEN ? AND ? ORDER BY date DESC, id DESC'''),
+        [_k('quote_no'), _k('d'), _k('valid_until'), _k('customer_name'), _m('total'), _k('status'), _k('converted_bill_no')],
+        summary: (r) => 'Quotations: ${r.length}   Total: ${fmt(_sum(r, 'total'))}'),
+  ),
+  ReportDef(
+    id: 'serial_inventory', group: 'Documents & Logs', icon: '🔢', title: 'Serial Inventory', hasDate: false,
+    cols: const [
+      RCol('Serial', 140), RCol('Item', 180), RCol('Status', 80), RCol('GRN', 100), RCol('Sold Bill', 110),
+      RCol('Warranty Start', 100), RCol('Warranty End', 100),
+    ],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT s.serial_no AS serial_no, COALESCE(p.name,s.product_id) AS name, s.status AS status, s.grn_no AS grn_no,
+               s.sale_bill_no AS sale_bill_no, s.warranty_start AS ws, s.warranty_end AS we
+        FROM product_serials s LEFT JOIN products p ON p.code=s.product_id ORDER BY s.id DESC LIMIT 5000'''));
+      final inStock = rows.where((r) => t(r['status']) == 'IN_STOCK').length;
+      return _table(rows, [_k('serial_no'), _k('name'), _k('status'), _k('grn_no'), _k('sale_bill_no'), _dt('ws'), _dt('we')],
+          'Serials: ${rows.length}   In stock: $inStock   Sold: ${rows.length - inStock}');
+    },
+  ),
+  ReportDef(
+    id: 'audit_log', group: 'Documents & Logs', icon: '📝', title: 'Audit Log',
+    cols: const [RCol('Date', 140), RCol('Action', 140), RCol('Detail', 260)],
+    run: _simple(_q(r'''
+        SELECT date, action, detail FROM audit_log WHERE substr(date,1,10) BETWEEN ? AND ? ORDER BY id DESC LIMIT 5000'''),
+        [_k('date'), _k('action'), _k('detail')]),
+  ),
+  ReportDef(
+    id: 'barcode_scans', group: 'Documents & Logs', icon: '📷', title: 'Barcode Scan Log',
+    cols: const [RCol('Time', 140), RCol('Payload', 160), RCol('Context', 100), RCol('Matched Code', 110), RCol('Action', 100)],
+    run: _simple(_q(r'''
+        SELECT ts, payload, context, matched_code, action FROM barcode_scans
+        WHERE substr(ts,1,10) BETWEEN ? AND ? ORDER BY scan_id DESC LIMIT 5000'''),
+        [_k('ts'), _k('payload'), _k('context'), _k('matched_code'), _k('action')]),
+  ),
+  ReportDef(
+    id: 'barcode_labels', group: 'Documents & Logs', icon: '🏷️', title: 'Barcode Labels (Sticker list)', hasDate: false,
+    cols: const [RCol('Code', 80), RCol('Item', 200), RCol('Barcode', 140), RCol('Price', 90, right: true)],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT code, name, COALESCE(NULLIF(primary_barcode,''),code) AS barcode, price
+        FROM products WHERE COALESCE(is_active,1)=1 AND COALESCE(item_type,'')!='Service' ORDER BY name'''));
+      return _table(rows, [_k('code'), _k('name'), _k('barcode'), _m('price')], 'Labels: ${rows.length}');
+    },
+  ),
+  ReportDef(
+    id: 'pack_barcodes', group: 'Documents & Logs', icon: '📦', title: 'Pack / Extra Barcodes', hasDate: false,
+    cols: const [RCol('Code', 80), RCol('Item', 200), RCol('Extra Barcode', 150), RCol('Label', 120)],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT b.product_id AS code, COALESCE(p.name,'') AS name, b.barcode_value AS barcode, b.label AS label
+        FROM product_barcodes b LEFT JOIN products p ON p.code=b.product_id ORDER BY b.id DESC'''));
+      return _table(rows, [_k('code'), _k('name'), _k('barcode'), _k('label')], 'Extra barcodes: ${rows.length}');
+    },
+  ),
+
+  // ---- Service / warranty / AMC ----
+  ReportDef(
+    id: 'service_summary', group: 'Service & Warranty', icon: '🛠️', title: 'Service Summary',
+    cols: const [
+      RCol('Status', 110), RCol('Tickets', 70, right: true), RCol('Billed', 100, right: true),
+      RCol('Paid', 100, right: true), RCol('Due', 100, right: true),
+    ],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT COALESCE(NULLIF(status,''),'(none)') AS status, COUNT(*) AS cnt, SUM(final_amount) AS billed,
+               SUM(paid_amount) AS paid, SUM(due_amount) AS due
+        FROM service_tickets WHERE substr(date,1,10) BETWEEN ? AND ? GROUP BY 1 ORDER BY cnt DESC'''), [f, to]);
+      return _table(rows, [_k('status'), _n('cnt'), _m('billed'), _m('paid'), _m('due')],
+          'Tickets: ${rows.fold<int>(0, (a, r) => a + _d(r['cnt']).toInt())}   Billed: ${fmt(_sum(rows, 'billed'))}   Due: ${fmt(_sum(rows, 'due'))}');
+    },
+  ),
+  ReportDef(
+    id: 'warranty_vs_paid', group: 'Service & Warranty', icon: '🛡️', title: 'Warranty vs Paid',
+    cols: const [
+      RCol('Service Type', 130), RCol('Tickets', 70, right: true), RCol('Billed', 100, right: true),
+      RCol('Paid', 100, right: true), RCol('Due', 100, right: true),
+    ],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT COALESCE(NULLIF(service_type,''),'(none)') AS stype, COUNT(*) AS cnt, SUM(final_amount) AS billed,
+               SUM(paid_amount) AS paid, SUM(due_amount) AS due
+        FROM service_tickets WHERE substr(date,1,10) BETWEEN ? AND ? GROUP BY 1 ORDER BY cnt DESC'''), [f, to]);
+      return _table(rows, [_k('stype'), _n('cnt'), _m('billed'), _m('paid'), _m('due')], 'Types: ${rows.length}');
+    },
+  ),
+  ReportDef(
+    id: 'warranty_mgmt', group: 'Service & Warranty', icon: '🛠', title: 'Warranty Management', hasDate: false,
+    open: () => const WarrantyScreen(),
+  ),
+  ReportDef(
+    id: 'product_warranty', group: 'Service & Warranty', icon: '🛡️', title: 'Product Warranty Details (customer + vendor)',
+    cols: const [
+      RCol('Bill', 100), RCol('Sold', 90), RCol('Item', 160), RCol('Serial', 110), RCol('Customer', 130), RCol('Months', 60, right: true),
+      RCol('Cust. End', 90), RCol('Cust. Left', 80, right: true), RCol('Vendor', 120), RCol('Bought', 90), RCol('Vendor End', 90), RCol('Vendor Left', 80, right: true),
+    ],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT bill_no, substr(sale_date,1,10) AS sd, product, serial, customer, months, end_date, vendor, purchase_date, vendor_end
+        FROM kme_warranty WHERE substr(sale_date,1,10) BETWEEN ? AND ? ORDER BY id DESC'''), [f, to]);
+      var active = 0;
+      final out = <List<String>>[];
+      for (final r in rows) {
+        final cl = t(r['end_date']).isEmpty ? '' : _daysLeft(t(r['end_date']));
+        final vl = t(r['vendor_end']).isEmpty ? '' : _daysLeft(t(r['vendor_end']));
+        if (cl is int && cl >= 0) active++;
+        out.add([
+          t(r['bill_no']), t(r['sd']), t(r['product']), t(r['serial']), t(r['customer']), qty(r['months']), d10(r['end_date']),
+          cl is int ? (cl >= 0 ? '$cl d' : 'Expired') : '', t(r['vendor']), d10(r['purchase_date']), d10(r['vendor_end']),
+          vl is int ? (vl >= 0 ? '$vl d' : 'Expired') : '',
+        ]);
+      }
+      return ReportData(out, 'Warranties: ${rows.length}   Customer warranty active: $active');
+    },
+  ),
+  ReportDef(
+    id: 'amc', group: 'Service & Warranty', icon: '📄', title: 'AMC & Maintenance', hasDate: false,
+    cols: const [
+      RCol('Contract', 100), RCol('Client', 140), RCol('Product', 150), RCol('Start', 90), RCol('End', 90),
+      RCol('Visits', 70, right: true), RCol('Amount', 90, right: true), RCol('Paid', 90, right: true), RCol('Active', 60),
+    ],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT contract_no, client_name, product_name, start_date, end_date, visits_done || '/' || visits_total AS visits,
+               amount, paid_amount, CASE WHEN COALESCE(active,1)=1 THEN 'Yes' ELSE 'No' END AS active
+        FROM amc_contracts ORDER BY id DESC'''));
+      return _table(rows, [_k('contract_no'), _k('client_name'), _k('product_name'), _dt('start_date'), _dt('end_date'), _k('visits'), _m('amount'), _m('paid_amount'), _k('active')],
+          'Contracts: ${rows.length}   Amount: ${fmt(_sum(rows, 'amount'))}   Paid: ${fmt(_sum(rows, 'paid_amount'))}');
+    },
+  ),
+  ReportDef(
+    id: 'spare_parts', group: 'Service & Warranty', icon: '🔧', title: 'Spare Parts Usage',
+    cols: const [RCol('Code', 90), RCol('Part', 190), RCol('Qty', 60, right: true), RCol('Billed', 100, right: true), RCol('Cost', 100, right: true)],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT code, name, SUM(qty) AS qty, SUM(total) AS total, SUM(cost_total) AS cost
+        FROM service_parts WHERE substr(date,1,10) BETWEEN ? AND ? GROUP BY code, name ORDER BY total DESC'''), [f, to]);
+      return _table(rows, [_k('code'), _k('name'), _n('qty'), _m('total'), _m('cost')], 'Parts: ${rows.length}   Billed: ${fmt(_sum(rows, 'total'))}');
+    },
+  ),
+  ReportDef(
+    id: 'technician', group: 'Service & Warranty', icon: '👨‍🔧', title: 'Technician Performance',
+    cols: const [RCol('Technician', 150), RCol('Tickets', 70, right: true), RCol('Billed', 100, right: true), RCol('Paid', 100, right: true)],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT COALESCE(NULLIF(technician,''),'(unassigned)') AS tech, COUNT(*) AS cnt, SUM(final_amount) AS billed, SUM(paid_amount) AS paid
+        FROM service_tickets WHERE substr(date,1,10) BETWEEN ? AND ? GROUP BY 1 ORDER BY cnt DESC'''), [f, to]);
+      return _table(rows, [_k('tech'), _n('cnt'), _m('billed'), _m('paid')], 'Technicians: ${rows.length}');
+    },
+  ),
+  ReportDef(
+    id: 'client_service', group: 'Service & Warranty', icon: '📜', title: 'Client Service History',
+    cols: const [
+      RCol('Ticket', 100), RCol('Date', 90), RCol('Client', 140), RCol('Product', 150), RCol('Serial', 110),
+      RCol('Type', 80), RCol('Status', 90), RCol('Billed', 90, right: true), RCol('Due', 90, right: true),
+    ],
+    run: _simple(_q(r'''
+        SELECT ticket_no, substr(date,1,10) AS d, client_name, product_name, serial, service_type, status, final_amount, due_amount
+        FROM service_tickets WHERE substr(date,1,10) BETWEEN ? AND ? ORDER BY date DESC, id DESC'''),
+        [_k('ticket_no'), _k('d'), _k('client_name'), _k('product_name'), _k('serial'), _k('service_type'), _k('status'), _m('final_amount'), _m('due_amount')],
+        summary: (r) => 'Tickets: ${r.length}   Billed: ${fmt(_sum(r, 'final_amount'))}   Due: ${fmt(_sum(r, 'due_amount'))}'),
+  ),
+
+  // ---- Direct sell (isolated) ----
+  ReportDef(
+    id: 'ds_bills', group: 'Direct Sell', icon: '🧾', title: 'Direct Sell Bills (isolated)',
+    cols: const [
+      RCol('Bill No', 110), RCol('Date', 90), RCol('Customer', 140), RCol('Mode', 90),
+      RCol('Net Bill', 90, right: true), RCol('Paid', 90, right: true), RCol('Due', 90, right: true),
+    ],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT bill_no, substr(date,1,10) AS d, customer_name, sale_mode, total, paid_amount, due_amount, status
+        FROM sales WHERE COALESCE(sale_mode,'STOCK_SELL')!='STOCK_SELL' AND substr(date,1,10) BETWEEN ? AND ?
+        ORDER BY date DESC, id DESC'''), [f, to]);
+      final ok = rows.where((r) => t(r['status']) != 'Cancelled').toList();
+      return _table(rows, [_k('bill_no'), _k('d'), _k('customer_name'), _k('sale_mode'), _m('total'), _m('paid_amount'), _m('due_amount')],
+          'Bills: ${ok.length}   Net: ${fmt(_sum(ok, 'total'))}   Paid: ${fmt(_sum(ok, 'paid_amount'))}   Due: ${fmt(_sum(ok, 'due_amount'))}');
+    },
+  ),
+  ReportDef(
+    id: 'ds_channel', group: 'Direct Sell', icon: '📡', title: 'Direct Sell Channel Watch',
+    cols: const [
+      RCol('Channel', 90), RCol('Bill Paid (in)', 100, right: true), RCol('Collection cash', 100, right: true),
+      RCol('Advance (in)', 95, right: true), RCol('Refund (out)', 95, right: true), RCol('Expense (out)', 95, right: true),
+      RCol('Net Received', 100, right: true), RCol('Paid Bills', 70, right: true),
+    ],
+    run: (db, f, to) async {
+      final m = await dsChannelSplit(db, f, to);
+      final rows = <List<String>>[];
+      var bp = 0.0, co = 0.0, ad = 0.0, rf = 0.0, ex = 0.0, net = 0.0;
+      m.forEach((ch, v) {
+        if (v.empty) return;
+        bp += v.billPaid; co += v.collection; ad += v.advance; rf += v.refund; ex += v.expense; net += v.net;
+        rows.add([ch, fmt(v.billPaid), fmt(v.collection), fmt(v.advance), fmt(v.refund), fmt(v.expense), fmt(v.net), '${v.bills}']);
+      });
+      return ReportData(rows,
+          'Bill ${fmt(bp)} + Collection ${fmt(co)} + Advance ${fmt(ad)} - Refund ${fmt(rf)} - Expense ${fmt(ex)} = Net received ${fmt(net)}');
+    },
+  ),
+  ReportDef(
+    id: 'ds_adjusted', group: 'Direct Sell', icon: '📑', title: 'Direct Sell Adjusted Summary 🔒', locked: true, hasDate: false,
+    cols: const [
+      RCol('Type', 70), RCol('Period', 90), RCol('Final Sales', 100, right: true), RCol('Actual Cost', 100, right: true),
+      RCol('Adj Expense', 100, right: true), RCol('Adj Discount', 100, right: true), RCol('Est. Profit', 100, right: true), RCol('Status', 80),
+    ],
+    run: (db, f, to) async {
+      final rows = await db.rawQuery(_q(r'''
+        SELECT period_type, period_key, final_sales, actual_cost, adj_expense, adj_discount, est_profit, status
+        FROM direct_sell_reconciliations ORDER BY period_key DESC, id DESC'''));
+      return _table(rows, [_k('period_type'), _k('period_key'), _m('final_sales'), _m('actual_cost'), _m('adj_expense'), _m('adj_discount'), _m('est_profit'), _k('status')],
+          'Periods: ${rows.length}   Est. profit: ${fmt(_sum(rows, 'est_profit'))}');
+    },
+  ),
+  ReportDef(
+    id: 'ds_recon', group: 'Direct Sell', icon: '🧮', title: 'Direct Sell Reconciliation 🔒', locked: true, hasDate: false,
+    open: () => const DirectSellReconciliationScreen(),
+  ),
+  ReportDef(
+    id: 'ds_expense', group: 'Direct Sell', icon: '💸', title: 'Direct Sell Expense (isolated)',
+    cols: const [RCol('Date', 90), RCol('Category', 130), RCol('Amount', 100, right: true), RCol('Method', 80), RCol('Note', 180), RCol('Period', 80)],
+    run: _simple(_q(r'''
+        SELECT substr(date,1,10) AS d, category, amount, payment_method, note, ds_recon_period
+        FROM direct_sell_expenses WHERE substr(date,1,10) BETWEEN ? AND ? ORDER BY date DESC, id DESC'''),
+        [_k('d'), _k('category'), _m('amount'), _k('payment_method'), _k('note'), _k('ds_recon_period')],
+        summary: (r) => 'Entries: ${r.length}   Total: ${fmt(_sum(r, 'amount'))}'),
+  ),
+  ReportDef(
+    id: 'ds_advance', group: 'Direct Sell', icon: '🧾', title: 'Direct Sell Advance (isolated)',
+    cols: const [RCol('Date', 90), RCol('Customer', 150), RCol('Phone', 100), RCol('Amount', 100, right: true), RCol('Method', 80), RCol('Applied', 80, right: true), RCol('Status', 80)],
+    run: _simple(_q(r'''
+        SELECT substr(date,1,10) AS d, customer_name, customer_phone, amount, payment_method, applied, status
+        FROM direct_sell_advances WHERE substr(date,1,10) BETWEEN ? AND ? ORDER BY date DESC, id DESC'''),
+        [_k('d'), _k('customer_name'), _k('customer_phone'), _m('amount'), _k('payment_method'), _m('applied'), _k('status')],
+        summary: (r) => 'Advances: ${r.length}   Total: ${fmt(_sum(r, 'amount'))}'),
+  ),
+  ReportDef(
+    id: 'ds_statement', group: 'Direct Sell', icon: '📄', title: 'Direct Sell Client Statement',
+    cols: const [
+      RCol('Date', 90), RCol('Client', 130), RCol('Type', 130), RCol('Bill / Receipt', 120), RCol('Channel', 90),
+      RCol('In (bill/adv)', 100, right: true), RCol('Settled/Refund', 100, right: true),
+      RCol('Cash part', 90, right: true), RCol('Due / Open', 100, right: true),
+    ],
+    run: (db, f, to) async {
+      // Same ledger as the desktop: bills, collections, refunds, advances (type column);
+      // type the client's name or phone in the search box to see one client.
+      final rows = <Map<String, Object?>>[];
+      for (final r in await db.rawQuery(_q(r'''
+          SELECT substr(date,1,10) d, customer_name nm, customer_phone ph, bill_no ref, sale_mode ch, total, paid_amount, due_amount
+          FROM sales WHERE COALESCE(sale_mode,'STOCK_SELL')!='STOCK_SELL' AND COALESCE(status,'Completed')!='Cancelled'
+            AND substr(date,1,10) BETWEEN ? AND ?'''), [f, to])) {
+        rows.add({'d': r['d'], 'who': '${t(r['nm'])} ${t(r['ph'])}'.trim(), 'type': 'Bill', 'ref': r['ref'], 'ch': r['ch'], 'in': r['total'], 'set': null, 'cash': r['paid_amount'], 'due': r['due_amount']});
+      }
+      for (final r in await db.rawQuery(_q(r'''
+          SELECT substr(date,1,10) d, customer_name nm, customer_phone ph, bill_no ref, payment_method ch, amount, cash_part, advance_part
+          FROM direct_sell_collections WHERE substr(date,1,10) BETWEEN ? AND ?'''), [f, to])) {
+        rows.add({'d': r['d'], 'who': '${t(r['nm'])} ${t(r['ph'])}'.trim(), 'type': ((r['ch'] ?? '') == 'Advance') ? 'Collection (advance)' : 'Collection', 'ref': r['ref'], 'ch': r['ch'], 'in': null, 'set': r['amount'], 'cash': r['cash_part'], 'due': r['advance_part']});
+      }
+      for (final r in await db.rawQuery(_q(r'''
+          SELECT substr(date,1,10) d, customer_name nm, customer_phone ph, return_no ref, refund_mode ch, refund_amount
+          FROM direct_sell_returns WHERE substr(date,1,10) BETWEEN ? AND ?'''), [f, to])) {
+        rows.add({'d': r['d'], 'who': '${t(r['nm'])} ${t(r['ph'])}'.trim(), 'type': 'Return (refund)', 'ref': r['ref'], 'ch': r['ch'], 'in': null, 'set': r['refund_amount'], 'cash': null, 'due': null});
+      }
+      for (final r in await db.rawQuery(_q(r'''
+          SELECT substr(date,1,10) d, id, customer_name nm, customer_phone ph, payment_method ch, amount, applied
+          FROM direct_sell_advances WHERE substr(date,1,10) BETWEEN ? AND ?'''), [f, to])) {
+        final open = ((r['amount'] as num?) ?? 0) - ((r['applied'] as num?) ?? 0);
+        rows.add({'d': r['d'], 'who': '${t(r['nm'])} ${t(r['ph'])}'.trim(), 'type': 'Advance received', 'ref': 'DSA-${r['id']}', 'ch': r['ch'], 'in': r['amount'], 'set': null, 'cash': null, 'due': open < 0 ? 0 : open});
+      }
+      rows.sort((a, b) => '${a['d']}'.compareTo('${b['d']}'));
+      String mm(Object? v) => v == null ? '' : fmt(v);
+      final bills = rows.where((r) => r['type'] == 'Bill');
+      final billT = bills.fold<double>(0, (a, r) => a + ((r['in'] as num?) ?? 0).toDouble());
+      final dueT = bills.fold<double>(0, (a, r) => a + ((r['due'] as num?) ?? 0).toDouble());
+      final setT = rows.where((r) => '${r['type']}'.startsWith('Collection')).fold<double>(0, (a, r) => a + ((r['set'] as num?) ?? 0).toDouble());
+      final retT = rows.where((r) => r['type'] == 'Return (refund)').fold<double>(0, (a, r) => a + ((r['set'] as num?) ?? 0).toDouble());
+      final live = dueT - setT;
+      return _table(rows, [(r) => t(r['d']), (r) => t(r['who']), (r) => t(r['type']), (r) => t(r['ref']), (r) => t(r['ch']), (r) => mm(r['in']), (r) => mm(r['set']), (r) => mm(r['cash']), (r) => mm(r['due'])],
+          'Bills: ${fmt(billT)}   Collected: ${fmt(setT)}   Refunds: ${fmt(retT)}   Live due: ${fmt(live < 0 ? 0 : live)}');
+    },
+  ),
+];
+
+String reportToday() => _today();

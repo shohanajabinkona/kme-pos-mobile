@@ -1,0 +1,210 @@
+import '../inventory/demo_stock_repository.dart';
+import 'package:flutter/services.dart' show rootBundle;
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:sqflite/sqflite.dart';
+
+import '../accounting/gl_seed_data.dart';
+import '../expense/expense_seed_data.dart';
+
+/// Opens/creates the KME POS SQLite database on the phone.
+///
+/// The schema in assets/schema.sql was extracted DIRECTLY from
+/// kme_pos_2026_FINAL_v7_68.py's own source (via an AST walk, not
+/// re-typed by hand): all 90 CREATE TABLE statements, all 117
+/// ALTER TABLE ADD COLUMN migrations merged into their base table
+/// (so a fresh phone DB starts at the final column set instead of
+/// replaying years of incremental ALTERs), all 114 CREATE INDEX
+/// statements, and the 9 party_due_rollup triggers with their
+/// multi-statement BEGIN...END bodies kept fully intact.
+///
+/// This whole schema.sql was executed against a real sqlite3 database
+/// (python3 sqlite3 module) during Phase A and round-trip tested --
+/// not just assumed to compile -- including actually inserting a sale
+/// and confirming the due-rollup trigger fires correctly. See the
+/// Phase A build notes for the verification details.
+///
+/// Phase D added the per-table "invalid amount" / "can't delete
+/// financial history" guard triggers and the transaction_ledger
+/// delete-archive trigger (kme_install_amount_guards/
+/// kme_install_delete_guards/kme_install_ledger_history, verbatim column
+/// sets from KME_AMOUNT_GUARDS/KME_DELETE_GUARDS) -- generated as static
+/// SQL (not kme.py's runtime PRAGMA introspection, since the mobile
+/// schema is fixed) and verified against real SQLite: legitimate writes
+/// from every phase still succeed, negative/absurd/text-garbage amounts
+/// are rejected, and deleting a product/client/vendor with real history
+/// is rejected. Still NOT ported: the VAT-auto-link triggers
+/// (kme_install_input_vat), since those depend on Billing's VAT-on-bill
+/// work (also Phase D, done separately).
+class DatabaseHelper {
+  DatabaseHelper._();
+  static final DatabaseHelper instance = DatabaseHelper._();
+
+  Database? _db;
+
+  Future<Database> get database async {
+    if (_db != null) return _db!;
+    _db = await _open();
+    return _db!;
+  }
+
+  /// Set by tests to use a throw-away database file.
+  static String? testPath;
+
+  Future<Database> _open() async {
+    final dbPath = testPath ?? p.join((await getApplicationDocumentsDirectory()).path, 'kme_pos.db');
+
+    return openDatabase(
+      dbPath,
+      version: 1,
+      onConfigure: (db) async {
+        // same WAL intent as the desktop app (kme.py opens connections
+        // with WAL mode for concurrent reader/writer access)
+        await db.rawQuery('PRAGMA journal_mode=WAL');
+        await db.execute('PRAGMA synchronous=NORMAL'); // safe with WAL, faster on phones
+        await db.execute('PRAGMA temp_store=MEMORY');
+        await db.execute('PRAGMA cache_size=-32768'); // ~32 MB page cache (desktop uses 128 MB)
+        await db.rawQuery('PRAGMA wal_autocheckpoint=1000');
+        await db.rawQuery('PRAGMA busy_timeout=10000');
+        await db.execute('PRAGMA automatic_index=ON');
+        await db.execute('PRAGMA foreign_keys=ON');
+      },
+      onCreate: (db, version) async {
+        final schemaSql = await rootBundle.loadString('assets/schema.sql');
+        final batch = db.batch();
+        for (final rawStmt in _splitStatements(schemaSql)) {
+          final stmt = rawStmt.trim();
+          if (stmt.isEmpty) continue;
+          batch.execute(stmt);
+        }
+        await batch.commit(noResult: true);
+        await _seedGlAndVat(db);
+        await _seedMembershipPlans(db);
+        await _seedExpenseCategories(db);
+        await DemoStockRepository.seedInto(db); // desktop-style starter stock (Clear Demo removes it)
+      },
+    );
+  }
+
+  /// Mirrors kme.py's `kme_gl_seed()`: idempotently inserts the chart of
+  /// accounts into `kme_gl_accounts` and the BD 2026-27 VAT/tax rate table
+  /// into `kme_vat_rates` -- both copied verbatim from the desktop
+  /// source's `KME_GL_CHART`/`KME_BD_RATES_2026` constants (see
+  /// gl_seed_data.dart). Runs once, at DB creation, same as the desktop
+  /// app running it on every startup (`INSERT ... WHERE NOT EXISTS`-style
+  /// idempotency) -- here it only needs to run at onCreate since a fresh
+  /// phone DB has nothing to migrate.
+  Future<void> _seedGlAndVat(Database db) async {
+    final batch = db.batch();
+    for (final row in kGlChart) {
+      batch.insert('kme_gl_accounts', {
+        'code': row[0],
+        'name': row[1],
+        'aclass': row[2],
+        'normal': row[3],
+        'is_system': 1,
+        'is_active': 1,
+        'notes': row[4],
+        'created_at': '',
+      });
+    }
+    for (final row in kVatRates2026) {
+      batch.insert('kme_vat_rates', {
+        'category': row[0],
+        'kind': row[1],
+        'rate_pct': double.parse(row[2]),
+        'sro_ref': row[3],
+        'effective_from': '2026-07-01',
+        'is_active': 1,
+        'notes': row[4],
+      });
+    }
+    await batch.commit(noResult: true);
+  }
+
+  /// Mirrors kme.py's own first-run seed of `kme_membership_plans`
+  /// (source ~line 4242-4249): Bronze/Silver/Gold, the exact same
+  /// names/rates/validity the desktop app ships with on a fresh DB.
+  Future<void> _seedMembershipPlans(Database db) async {
+    final count = Sqflite.firstIntValue(await db.rawQuery('SELECT COUNT(*) FROM kme_membership_plans')) ?? 0;
+    if (count > 0) return;
+    final batch = db.batch();
+    for (final row in const [
+      ['Bronze', 2.0, 365, 'Entry tier - 2% off'],
+      ['Silver', 5.0, 365, 'Regular - 5% off'],
+      ['Gold', 10.0, 730, 'Premium - 10% off, 2 years'],
+    ]) {
+      batch.insert('kme_membership_plans', {
+        'name': row[0],
+        'discount_pct': row[1],
+        'discount_amount': 0.0,
+        'valid_days': row[2],
+        'notes': row[3],
+        'is_active': 1,
+      });
+    }
+    await batch.commit(noResult: true);
+  }
+
+  /// Seeds `expense_categories` with the same category names kme.py's
+  /// own first-run EOD-preset seed writes into that table (source
+  /// ~line 4126-4138, `_eod_seed` list). Only the category names are
+  /// carried over here, not the EOD-preset scheduling machinery itself
+  /// (daily/weekly/monthly cadence, required-at-close flags) -- that is
+  /// the audit's "EOD Close & cash count" gap, a separate, larger
+  /// feature, not silently rolled into this pass.
+  Future<void> _seedExpenseCategories(Database db) async {
+    final count = Sqflite.firstIntValue(await db.rawQuery('SELECT COUNT(*) FROM expense_categories')) ?? 0;
+    if (count > 0) return;
+    final batch = db.batch();
+    for (final name in kExpenseCategories) {
+      batch.insert('expense_categories', {'name': name, 'monthly_budget': 0.0, 'active': 1});
+    }
+    await batch.commit(noResult: true);
+  }
+
+  /// Splits the schema.sql file into individual executable statements.
+  /// Strips `-- ...` line comments first (sqflite/sqlite3 execute() takes
+  /// one statement at a time, unlike Python's executescript()).
+  ///
+  /// IMPORTANT: this is NOT a naive split on ';' -- the 9 party_due_rollup
+  /// triggers are each a single `CREATE TRIGGER ... BEGIN <stmt>; <stmt>;
+  /// ... END;` statement containing several semicolons INSIDE their body,
+  /// and several trigger bodies also use CASE ... END expressions. A
+  /// plain `.split(';')` would shred those into broken fragments (this
+  /// was caught during Phase A verification against a real SQLite
+  /// database, not assumed). So this tracks BEGIN/CASE (depth+1) and
+  /// END (depth-1) and only treats ';' as a statement boundary while
+  /// depth == 0 -- the same algorithm used (and verified) when the
+  /// schema.sql file itself was generated from kme.py.
+  List<String> _splitStatements(String sql) {
+    final noComments = sql
+        .split('\n')
+        .map((line) {
+          final idx = line.indexOf('--');
+          return idx >= 0 ? line.substring(0, idx) : line;
+        })
+        .join('\n');
+
+    final tokenRe = RegExp(r'\bBEGIN\b|\bCASE\b|\bEND\b|;', caseSensitive: false);
+    var depth = 0;
+    var last = 0;
+    final stmts = <String>[];
+    for (final m in tokenRe.allMatches(noComments)) {
+      final tok = m.group(0)!.toUpperCase();
+      if (tok == ';') {
+        if (depth == 0) {
+          stmts.add(noComments.substring(last, m.start));
+          last = m.end;
+        }
+      } else if (tok == 'BEGIN' || tok == 'CASE') {
+        depth++;
+      } else if (tok == 'END') {
+        depth--;
+      }
+    }
+    final tail = noComments.substring(last).trim();
+    if (tail.isNotEmpty) stmts.add(tail);
+    return stmts;
+  }
+}

@@ -1,0 +1,453 @@
+import 'dart:convert';
+
+import 'package:sqflite/sqflite.dart';
+
+import '../db/database_helper.dart';
+import 'ds_channel.dart';
+
+/// Isolated Direct Sell money forms (kme.py ds_open_collection_window,
+/// advance and expense windows). Nothing here touches the normal sales,
+/// accounts or GL tables -- these rows only reach the books through the
+/// Reconciliation posting.
+class DsBillDue {
+  final String billNo, date, name, phone, recon;
+  final double total, paid, due, collected;
+  DsBillDue(this.billNo, this.date, this.name, this.phone, this.total, this.paid, this.due, this.collected, this.recon);
+  double get live => ((due - collected) * 100).round() / 100;
+}
+
+class DsCollectionRow {
+  final int id;
+  final String date, name, bills, channel, recon;
+  final double amount;
+  DsCollectionRow(this.id, this.date, this.name, this.amount, this.channel, this.bills, this.recon);
+  String get receipt => 'DSC-${date.replaceAll('-', '')}-$id';
+}
+
+class DsAdvanceRow {
+  final int id;
+  final String date, name, phone, channel, status, note, recon;
+  final double amount, applied;
+  DsAdvanceRow(this.id, this.date, this.name, this.phone, this.amount, this.applied, this.channel, this.status, this.note, this.recon);
+  double get open => amount - applied;
+}
+
+class DsExpenseRow {
+  final int id;
+  final String date, category, channel, note, recon;
+  final double amount;
+  DsExpenseRow(this.id, this.date, this.category, this.amount, this.channel, this.note, this.recon);
+}
+
+class DsMoneyRepository {
+  Future<Database> get _db async => DatabaseHelper.instance.database;
+
+  String _today() => DateTime.now().toIso8601String().substring(0, 10);
+
+  Future<List<String>> channels() async {
+    final db = await _db;
+    final r = await db.rawQuery("SELECT name FROM direct_sell_channels WHERE COALESCE(is_active,1)=1 ORDER BY COALESCE(sort,0), id");
+    final out = [for (final x in r) '${x['name']}'.trim()].where((s) => s.isNotEmpty).toList();
+    return out.isEmpty ? ['Cash', 'bKash', 'Nagad', 'Rocket', 'Bank'] : out;
+  }
+
+  // ---------------- Due collection ----------------
+  Future<Map<String, double>> _collectedMap(DatabaseExecutor db) async {
+    final out = <String, double>{};
+    for (final r in await db.rawQuery("SELECT COALESCE(allocated_json,'[]') j FROM direct_sell_collections")) {
+      try {
+        for (final a in (jsonDecode('${r['j']}') as List)) {
+          final b = '${a['bill_no']}';
+          out[b] = (out[b] ?? 0) + ((a['amount'] as num?)?.toDouble() ?? 0);
+        }
+      } catch (_) {}
+    }
+    return out;
+  }
+
+  /// Open Direct Sell bills (live due > 0), optionally filtered by name/phone/bill.
+  Future<List<DsBillDue>> openBills({String q = ''}) async {
+    final db = await _db;
+    final cm = await _collectedMap(db);
+    final rows = await db.rawQuery(
+        "SELECT bill_no, substr(date,1,10) d, COALESCE(customer_name,'') n, COALESCE(customer_phone,'') p, "
+        "COALESCE(total,0) t, COALESCE(paid_amount,0) pd, COALESCE(due_amount,0) du, COALESCE(ds_recon_period,'') rp "
+        "FROM sales WHERE COALESCE(sale_mode,'STOCK_SELL')='DIRECT_SELL' AND COALESCE(status,'Completed')!='Cancelled' ORDER BY date, id");
+    final ql = q.trim().toLowerCase();
+    final out = <DsBillDue>[];
+    for (final r in rows) {
+      final b = DsBillDue('${r['bill_no']}', '${r['d']}', '${r['n']}', '${r['p']}', (r['t'] as num).toDouble(),
+          (r['pd'] as num).toDouble(), (r['du'] as num).toDouble(), cm['${r['bill_no']}'] ?? 0, '${r['rp']}');
+      if (b.live <= 0.004) continue;
+      if (ql.isNotEmpty && !b.name.toLowerCase().contains(ql) && !b.phone.toLowerCase().contains(ql) && !b.billNo.toLowerCase().contains(ql)) continue;
+      out.add(b);
+    }
+    return out;
+  }
+
+  Future<double> advanceOpenFor(String phone, {DatabaseExecutor? ex}) async {
+    final db = ex ?? await _db;
+    final r = await db.rawQuery(
+        "SELECT COALESCE(SUM(amount-COALESCE(applied,0)),0) s FROM direct_sell_advances WHERE customer_phone=? AND COALESCE(status,'Open')='Open'", [phone]);
+    return (r.first['s'] as num).toDouble();
+  }
+
+  Future<void> _consumeAdvance(DatabaseExecutor ex, String phone, double amt) async {
+    var left = amt;
+    final rows = await ex.rawQuery(
+        "SELECT id, amount, COALESCE(applied,0) ap FROM direct_sell_advances WHERE customer_phone=? AND COALESCE(status,'Open')='Open' ORDER BY date, id", [phone]);
+    for (final r in rows) {
+      if (left <= 0.004) break;
+      final open = (r['amount'] as num).toDouble() - (r['ap'] as num).toDouble();
+      final take = open < left ? open : left;
+      final ap = (r['ap'] as num).toDouble() + take;
+      final full = ap >= (r['amount'] as num).toDouble() - 0.004;
+      await ex.update('direct_sell_advances', {'applied': ap, 'status': full ? 'Used' : 'Open'}, where: 'id=?', whereArgs: [r['id']]);
+      left -= take;
+    }
+  }
+
+  Future<void> _releaseAdvance(DatabaseExecutor ex, String phone, double amt) async {
+    var left = amt;
+    final rows = await ex.rawQuery(
+        "SELECT id, COALESCE(applied,0) ap, amount FROM direct_sell_advances WHERE customer_phone=? AND COALESCE(applied,0)>0 ORDER BY date DESC, id DESC", [phone]);
+    for (final r in rows) {
+      if (left <= 0.004) break;
+      final ap = (r['ap'] as num).toDouble();
+      final give = ap < left ? ap : left;
+      await ex.update('direct_sell_advances', {'applied': ap - give, 'status': 'Open'}, where: 'id=?', whereArgs: [r['id']]);
+      left -= give;
+    }
+  }
+
+  /// mode: 'full' (pay each selected bill's whole live due), 'partial' /
+  /// 'selected' (spread [amount] over the selected bills in date order).
+  /// Returns the receipt number. Throws String on a validation problem.
+  Future<String> saveCollection({
+    required List<DsBillDue> bills,
+    required String mode,
+    required double amount,
+    required String channel,
+    String date = '',
+    String note = '',
+    bool useAdvance = false,
+  }) async {
+    if (bills.isEmpty) throw 'অন্তত একটি Direct Sell ইনভয়েস নির্বাচন করুন।';
+    final dt = date.isEmpty ? _today() : date;
+    final ordered = [...bills]..sort((a, b) => a.date == b.date ? a.billNo.compareTo(b.billNo) : a.date.compareTo(b.date));
+    final liveSum = ordered.fold<double>(0, (s, b) => s + b.live);
+    var amt = mode == 'full' ? liveSum : amount;
+    if (amt <= 0) throw 'কালেকশনের পরিমাণ ০ হতে পারবে না।';
+    if (amt > liveSum + 0.005) throw 'প্রাপ্তি ${amt.toStringAsFixed(2)} নির্বাচিত ইনভয়েসের লাইভ বাকির (${liveSum.toStringAsFixed(2)}) চেয়ে বেশি।';
+    final alloc = <Map<String, Object>>[];
+    var left = amt;
+    for (final b in ordered) {
+      if (left <= 0.004) break;
+      final take = b.live < left ? b.live : left;
+      if (take <= 0) continue;
+      alloc.add({'bill_no': b.billNo, 'amount': double.parse(take.toStringAsFixed(4))});
+      left = double.parse((left - take).toStringAsFixed(4));
+    }
+    if (left > 0.005) throw '${left.toStringAsFixed(2)} টাকা বরাদ্দ করা যায়নি।';
+    final first = ordered.first;
+    final db = await _db;
+    late int id;
+    await db.transaction((txn) async {
+      var advUse = 0.0;
+      if (useAdvance && first.phone.isNotEmpty) {
+        final open = await advanceOpenFor(first.phone, ex: txn);
+        advUse = open < amt ? open : amt;
+        if (advUse > 0.004) await _consumeAdvance(txn, first.phone, advUse);
+      }
+      id = await txn.insert('direct_sell_collections', {
+        'date': dt,
+        'bill_no': ordered.length == 1 ? first.billNo : '${ordered.length} bills',
+        'customer_name': first.name,
+        'customer_phone': first.phone,
+        'amount': amt,
+        'payment_method': dsNormChannel(channel),
+        'allocated_json': jsonEncode(alloc),
+        'notes': note,
+        'created_by': 'mobile',
+        'created_at': DateTime.now().toIso8601String(),
+        'ds_recon_period': '',
+        'cash_part': amt - advUse,
+        'advance_part': advUse,
+      });
+    });
+    return 'DSC-${dt.replaceAll('-', '')}-$id';
+  }
+
+  Future<List<DsCollectionRow>> collections() async {
+    final db = await _db;
+    final rows = await db.rawQuery(
+        "SELECT id, substr(COALESCE(date,''),1,10) d, COALESCE(bill_no,'') b, COALESCE(customer_name,'') n, COALESCE(amount,0) a, "
+        "COALESCE(payment_method,'') pm, COALESCE(allocated_json,'') j, COALESCE(ds_recon_period,'') rp "
+        "FROM direct_sell_collections ORDER BY date DESC, id DESC LIMIT 400");
+    return [
+      for (final r in rows)
+        DsCollectionRow(r['id'] as int, '${r['d']}', '${r['n']}', (r['a'] as num).toDouble(), dsNormChannel('${r['pm']}'), _billsText('${r['j']}', '${r['b']}'), '${r['rp']}')
+    ];
+  }
+
+  String _billsText(String j, String fallback) {
+    try {
+      final l = (jsonDecode(j) as List).map((a) => '${a['bill_no']}').toList();
+      if (l.isNotEmpty) return l.join(', ');
+    } catch (_) {}
+    return fallback;
+  }
+
+  /// Throws String when the collection is already inside a posted period.
+  Future<void> deleteCollection(int id) async {
+    final db = await _db;
+    await db.transaction((txn) async {
+      final r = await txn.rawQuery("SELECT COALESCE(ds_recon_period,'') rp, COALESCE(advance_part,0) ap, COALESCE(customer_phone,'') p FROM direct_sell_collections WHERE id=?", [id]);
+      if (r.isEmpty) return;
+      if ('${r.first['rp']}'.isNotEmpty) throw 'কালেকশন #$id ইতোমধ্যে মীমাংসা-পিরিয়ড \'${r.first['rp']}\'-এ পোস্টেড — মুছা যাবে না।';
+      final adv = (r.first['ap'] as num).toDouble();
+      if (adv > 0.004) await _releaseAdvance(txn, '${r.first['p']}', adv);
+      await txn.delete('direct_sell_collections', where: 'id=?', whereArgs: [id]);
+    });
+  }
+
+  // ---------------- Advances ----------------
+  Future<int> saveAdvance({required String name, required String phone, required double amount, required String channel, String date = '', String note = ''}) async {
+    if (phone.trim().isEmpty) throw 'মোবাইল নম্বর দিন।';
+    if (amount <= 0) throw 'অগ্রিমের পরিমাণ ০ হতে পারবে না।';
+    final db = await _db;
+    return db.insert('direct_sell_advances', {
+      'date': date.isEmpty ? _today() : date,
+      'customer_name': name.trim(),
+      'customer_phone': phone.trim(),
+      'amount': amount,
+      'payment_method': dsNormChannel(channel),
+      'applied': 0,
+      'note': note,
+      'status': 'Open',
+      'ds_recon_period': '',
+      'created_by': 'mobile',
+      'created_at': DateTime.now().toIso8601String(),
+    });
+  }
+
+  Future<List<DsAdvanceRow>> advances() async {
+    final db = await _db;
+    final rows = await db.rawQuery(
+        "SELECT id, substr(COALESCE(date,''),1,10) d, COALESCE(customer_name,'') n, COALESCE(customer_phone,'') p, COALESCE(amount,0) a, "
+        "COALESCE(applied,0) ap, COALESCE(payment_method,'') pm, COALESCE(status,'Open') st, COALESCE(note,'') nt, COALESCE(ds_recon_period,'') rp "
+        "FROM direct_sell_advances ORDER BY date DESC, id DESC LIMIT 400");
+    return [
+      for (final r in rows)
+        DsAdvanceRow(r['id'] as int, '${r['d']}', '${r['n']}', '${r['p']}', (r['a'] as num).toDouble(), (r['ap'] as num).toDouble(),
+            dsNormChannel('${r['pm']}'), '${r['st']}', '${r['nt']}', '${r['rp']}')
+    ];
+  }
+
+  Future<void> deleteAdvance(int id) async {
+    final db = await _db;
+    final r = await db.rawQuery("SELECT COALESCE(ds_recon_period,'') rp, COALESCE(applied,0) ap FROM direct_sell_advances WHERE id=?", [id]);
+    if (r.isEmpty) return;
+    if ('${r.first['rp']}'.isNotEmpty) throw 'অগ্রিম ইতোমধ্যে পোস্টেড পিরিয়ডে — মুছা যাবে না।';
+    if ((r.first['ap'] as num) > 0.004) throw 'এই অগ্রিম কালেকশনে ব্যবহার হয়েছে — আগে কালেকশন মুছুন।';
+    await db.delete('direct_sell_advances', where: 'id=?', whereArgs: [id]);
+  }
+
+  // ---------------- Expenses ----------------
+  Future<List<String>> expenseCategories() async {
+    final db = await _db;
+    final r = await db.rawQuery("SELECT name FROM direct_sell_exp_categories WHERE COALESCE(is_active,1)=1 ORDER BY COALESCE(sort,0), id");
+    final l = [for (final x in r) '${x['name']}'];
+    return l.isEmpty ? ['Transport', 'Packaging', 'Courier', 'Commission', 'Other'] : l;
+  }
+
+  Future<int> saveExpense({required String category, required double amount, required String channel, String date = '', String note = ''}) async {
+    if (category.trim().isEmpty) throw 'খাত লিখুন।';
+    if (amount <= 0) throw 'খরচের পরিমাণ ০ হতে পারবে না।';
+    final db = await _db;
+    return db.insert('direct_sell_expenses', {
+      'date': date.isEmpty ? _today() : date,
+      'category': category.trim(),
+      'amount': amount,
+      'payment_method': dsNormChannel(channel),
+      'note': note,
+      'ds_recon_period': '',
+      'created_by': 'mobile',
+      'created_at': DateTime.now().toIso8601String(),
+    });
+  }
+
+  Future<List<DsExpenseRow>> expenses() async {
+    final db = await _db;
+    final rows = await db.rawQuery(
+        "SELECT id, substr(COALESCE(date,''),1,10) d, COALESCE(category,'') c, COALESCE(amount,0) a, COALESCE(payment_method,'') pm, "
+        "COALESCE(note,'') nt, COALESCE(ds_recon_period,'') rp FROM direct_sell_expenses ORDER BY date DESC, id DESC LIMIT 400");
+    return [
+      for (final r in rows)
+        DsExpenseRow(r['id'] as int, '${r['d']}', '${r['c']}', (r['a'] as num).toDouble(), dsNormChannel('${r['pm']}'), '${r['nt']}', '${r['rp']}')
+    ];
+  }
+
+  Future<void> deleteExpense(int id) async {
+    final db = await _db;
+    final r = await db.rawQuery("SELECT COALESCE(ds_recon_period,'') rp FROM direct_sell_expenses WHERE id=?", [id]);
+    if (r.isEmpty) return;
+    if ('${r.first['rp']}'.isNotEmpty) throw 'খরচ ইতোমধ্যে পোস্টেড পিরিয়ডে — মুছা যাবে না।';
+    await db.delete('direct_sell_expenses', where: 'id=?', whereArgs: [id]);
+  }
+
+  // ---------------- Returns / refunds ----------------
+  /// Where the returned goods went (kme.py KME_GOODS_ACTIONS). Only recorded
+  /// here; stock and vendor effects happen at Reconciliation posting.
+  static const goodsActions = {
+    'ভেন্ডরকে ফেরত (Return to purchase vendor)': 'VENDOR',
+    'মূল স্টকে রাখব (Add to main stock)': 'STOCK',
+    'নষ্ট / Damaged (ভেন্ডর নেবে না)': 'DAMAGED',
+  };
+
+  Future<List<DsReturnBill>> returnBills({String q = ''}) async {
+    final db = await _db;
+    final rows = await db.rawQuery(
+        "SELECT bill_no, substr(date,1,10) d, COALESCE(customer_name,'') n, COALESCE(customer_phone,'') p, COALESCE(total,0) t "
+        "FROM sales WHERE COALESCE(sale_mode,'STOCK_SELL')='DIRECT_SELL' AND COALESCE(status,'Completed')!='Cancelled' ORDER BY date DESC, id DESC");
+    final ql = q.trim().toLowerCase();
+    return [
+      for (final r in rows)
+        if (ql.isEmpty || '${r['n']}'.toLowerCase().contains(ql) || '${r['p']}'.contains(ql) || '${r['bill_no']}'.toLowerCase().contains(ql))
+          DsReturnBill('${r['bill_no']}', '${r['d']}', '${r['n']}', '${r['p']}', (r['t'] as num).toDouble())
+    ];
+  }
+
+  Future<List<DsReturnItem>> returnItems(String billNo) async {
+    final db = await _db;
+    final lines = await db.rawQuery(
+        "SELECT id, COALESCE(name,'') n, COALESCE(qty,0) q, COALESCE(unit_price,0) up, COALESCE(cost_price,0) cp FROM sales_details WHERE bill_no=? ORDER BY id", [billNo]);
+    final back = <String, double>{};
+    for (final r in await db.rawQuery("SELECT COALESCE(items_json,'') j FROM direct_sell_returns WHERE original_bill_no=?", [billNo])) {
+      try {
+        for (final it in (jsonDecode('${r['j']}') as List)) {
+          final k = '${it['name']}';
+          back[k] = (back[k] ?? 0) + ((it['qty'] as num?)?.toDouble() ?? 0);
+        }
+      } catch (_) {}
+    }
+    return [
+      for (final l in lines)
+        DsReturnItem(l['id'] as int, '${l['n']}', (l['q'] as num).toDouble(),
+            ((l['q'] as num).toDouble() - (back['${l['n']}'] ?? 0)).clamp(0.0, double.infinity), (l['up'] as num).toDouble(), (l['cp'] as num).toDouble())
+    ];
+  }
+
+  Future<double> liveDue(String billNo) async {
+    final db = await _db;
+    final r = await db.rawQuery("SELECT COALESCE(due_amount,0) d FROM sales WHERE bill_no=?", [billNo]);
+    if (r.isEmpty) return 0;
+    final cm = await _collectedMap(db);
+    final v = (r.first['d'] as num).toDouble() - (cm[billNo] ?? 0);
+    return v < 0 ? 0 : double.parse(v.toStringAsFixed(2));
+  }
+
+  /// Value of returned lines after the bill's own discount (ds_return_value).
+  Future<double> returnValue(String billNo, double gross) async {
+    final db = await _db;
+    final r = await db.rawQuery("SELECT COALESCE(subtotal,0) s, COALESCE(total,0) t FROM sales WHERE bill_no=?", [billNo]);
+    if (r.isEmpty || (r.first['s'] as num) <= 0) return double.parse(gross.toStringAsFixed(2));
+    return double.parse((gross * (r.first['t'] as num).toDouble() / (r.first['s'] as num).toDouble()).toStringAsFixed(2));
+  }
+
+  /// qtys: sales_details id -> return qty. refund <= 0 means "the cash share"
+  /// (return value minus what the client still owes). Returns the return no.
+  Future<String> saveReturn({
+    required String billNo,
+    required Map<int, double> qtys,
+    required double refund,
+    required String channel,
+    required String goodsAction,
+    String date = '',
+    String note = '',
+  }) async {
+    final items = [for (final i in await returnItems(billNo)) if ((qtys[i.id] ?? 0) > 0) i];
+    for (final i in items) {
+      if (qtys[i.id]! > i.avail + 0.0001) throw '${i.name}: ফেরত পরিমাণ ০ থেকে ${i.avail} এর মধ্যে হতে হবে।';
+    }
+    if (items.isEmpty && refund <= 0) throw 'ফেরত আইটেমের পরিমাণ অথবা রিফান্ড টাকা দিন।';
+    final gross = items.fold<double>(0, (s, i) => s + qtys[i.id]! * i.price);
+    final cost = items.fold<double>(0, (s, i) => s + qtys[i.id]! * i.cost);
+    final value = await returnValue(billNo, gross);
+    final live = await liveDue(billNo);
+    final cashMax = (value - live) < 0 ? 0.0 : double.parse((value - live).toStringAsFixed(2));
+    var ref = refund;
+    if (ref <= 0) ref = cashMax;
+    if (value > 0 && ref > cashMax + 0.01) {
+      throw 'বিলে বাকি ${live.toStringAsFixed(2)} আছে। বাকি কাটলে নগদ রিফান্ড সর্বোচ্চ ${cashMax.toStringAsFixed(2)}।';
+    }
+    final dueAdj = value > 0 ? double.parse(((value - ref).clamp(0.0, live)).toStringAsFixed(2)) : 0.0;
+    final dt = date.isEmpty ? _today() : date;
+    final db = await _db;
+    final bill = await db.rawQuery("SELECT COALESCE(customer_name,'') n, COALESCE(customer_phone,'') p FROM sales WHERE bill_no=? LIMIT 1", [billNo]);
+    if (bill.isEmpty) throw 'বিল পাওয়া যায়নি।';
+    late String rno;
+    await db.transaction((txn) async {
+      final c = await txn.rawQuery("SELECT COUNT(*) c FROM direct_sell_returns WHERE date=?", [dt]);
+      rno = 'DSR-${dt.replaceAll('-', '')}-${(c.first['c'] as int) + 1}';
+      await txn.insert('direct_sell_returns', {
+        'return_no': rno,
+        'date': dt,
+        'original_bill_no': billNo,
+        'customer_name': bill.first['n'],
+        'customer_phone': bill.first['p'],
+        'refund_amount': ref,
+        'refund_mode': dsNormChannel(channel),
+        'note': note,
+        'items_json': jsonEncode([for (final i in items) {'id': i.id, 'name': i.name, 'qty': qtys[i.id], 'price': i.price, 'cost': i.cost}]),
+        'cost_amount': cost,
+        'ds_recon_period': '',
+        'created_by': 'mobile',
+        'created_at': DateTime.now().toIso8601String(),
+        'goods_action': goodsActions[goodsAction] ?? goodsAction,
+        'due_adjust': dueAdj,
+      });
+    });
+    return rno;
+  }
+
+  Future<List<DsReturnRow>> returns() async {
+    final db = await _db;
+    final rows = await db.rawQuery(
+        "SELECT id, COALESCE(return_no,'') rn, substr(COALESCE(date,''),1,10) d, COALESCE(original_bill_no,'') b, COALESCE(customer_name,'') n, "
+        "COALESCE(refund_amount,0) a, COALESCE(refund_mode,'') pm, COALESCE(ds_recon_period,'') rp, COALESCE(goods_action,'') ga "
+        "FROM direct_sell_returns ORDER BY date DESC, id DESC LIMIT 300");
+    return [
+      for (final r in rows)
+        DsReturnRow(r['id'] as int, '${r['rn']}', '${r['d']}', '${r['b']}', '${r['n']}', (r['a'] as num).toDouble(), dsNormChannel('${r['pm']}'), '${r['rp']}', '${r['ga']}')
+    ];
+  }
+
+  Future<void> deleteReturn(int id) async {
+    final db = await _db;
+    final r = await db.rawQuery("SELECT COALESCE(ds_recon_period,'') rp, COALESCE(return_no,'') rn FROM direct_sell_returns WHERE id=?", [id]);
+    if (r.isEmpty) return;
+    if ('${r.first['rp']}'.isNotEmpty) throw 'রিটার্ন ${r.first['rn']} পিরিয়ড \'${r.first['rp']}\'-এ পোস্টেড — মুছা যাবে না।';
+    await db.delete('direct_sell_returns', where: 'id=?', whereArgs: [id]);
+  }
+}
+
+class DsReturnBill {
+  final String billNo, date, name, phone;
+  final double total;
+  DsReturnBill(this.billNo, this.date, this.name, this.phone, this.total);
+}
+
+class DsReturnItem {
+  final int id;
+  final String name;
+  final double sold, avail, price, cost;
+  DsReturnItem(this.id, this.name, this.sold, this.avail, this.price, this.cost);
+}
+
+class DsReturnRow {
+  final int id;
+  final String no, date, bill, name, channel, recon, goods;
+  final double amount;
+  DsReturnRow(this.id, this.no, this.date, this.bill, this.name, this.amount, this.channel, this.recon, this.goods);
+}

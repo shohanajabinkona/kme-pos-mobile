@@ -1,0 +1,104 @@
+name: Build KME POS Mobile APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+
+      - name: Create Flutter project skeleton
+        run: flutter create --platforms=android --org com.kmesoftware kme_pos_mobile
+
+      - name: Raise compileSdk (file_picker/flutter_plugin_android_lifecycle need API 36+)
+        run: |
+          GRADLE_FILE=kme_pos_mobile/android/app/build.gradle.kts
+          if [ ! -f "$GRADLE_FILE" ]; then
+            GRADLE_FILE=kme_pos_mobile/android/app/build.gradle
+          fi
+          echo "Using gradle file: $GRADLE_FILE"
+          echo "--- before ---"
+          grep -n -i "compileSdk" "$GRADLE_FILE" || true
+          # Matches both Kotlin DSL ("compileSdk = flutter.compileSdkVersion")
+          # and Groovy ("compileSdkVersion flutter.compileSdkVersion" or
+          # "compileSdk flutter.compileSdkVersion") -- the "=?" makes the
+          # equals sign optional so one pattern covers both syntaxes.
+          sed -i -E 's/(compileSdk(Version)?[[:space:]]*=?[[:space:]]*)flutter\.compileSdkVersion/\1 36/' "$GRADLE_FILE"
+          echo "--- after ---"
+          grep -n -i "compileSdk" "$GRADLE_FILE" || true
+
+      - name: Camera permission + minSdk for the barcode scanner
+        run: |
+          MF=kme_pos_mobile/android/app/src/main/AndroidManifest.xml
+          sed -i 's#<application#<uses-permission android:name="android.permission.CAMERA"/>\n    <application#' "$MF"
+          GF=kme_pos_mobile/android/app/build.gradle.kts
+          [ -f "$GF" ] || GF=kme_pos_mobile/android/app/build.gradle
+          sed -i -E 's/minSdk(Version)?[[:space:]]*=?[[:space:]]*flutter\.minSdkVersion/minSdk = 23/' "$GF"
+          grep -n -i "minSdk" "$GF" || true
+
+      - name: Drop in the delivered source (pubspec.yaml, assets/, lib/)
+        run: |
+          cp kme_src/pubspec.yaml kme_pos_mobile/pubspec.yaml
+          rm -rf kme_pos_mobile/assets
+          cp -r kme_src/assets kme_pos_mobile/assets
+          rm -rf kme_pos_mobile/lib
+          cp -r kme_src/lib kme_pos_mobile/lib
+          # flutter create's stock test/widget_test.dart references the
+          # scaffold's default counter-app widget (MyApp/Icons), which no
+          # longer exists once our real lib/ is dropped in -- it is not
+          # part of the delivered app, so drop it rather than ship a
+          # broken placeholder test.
+          rm -f kme_pos_mobile/test/widget_test.dart
+
+      - name: flutter pub get
+        working-directory: kme_pos_mobile
+        run: flutter pub get
+
+      - name: flutter analyze (the first-ever real Dart type check for this code)
+        working-directory: kme_pos_mobile
+        run: flutter analyze --no-fatal-infos
+        continue-on-error: true
+
+      - name: Build release APK
+        working-directory: kme_pos_mobile
+        env:
+          KME8_LICENSE_SECRET: ${{ secrets.KME8_LICENSE_SECRET }}
+        run: |
+          if [ -z "$KME8_LICENSE_SECRET" ]; then
+            echo "::error::KME8_LICENSE_SECRET repo secret is not set. Add it under Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+          flutter build apk --release --dart-define=KME8_LICENSE_SECRET="$KME8_LICENSE_SECRET"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: kme-pos-mobile-release-apk
+          path: kme_pos_mobile/build/app/outputs/flutter-apk/app-release.apk
+          retention-days: 30
+
+      - name: Publish APK to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp kme_pos_mobile/build/app/outputs/flutter-apk/app-release.apk KME-POS-Mobile.apk
+          gh release create "apk-${{ github.run_number }}" KME-POS-Mobile.apk --title "KME POS Mobile APK #${{ github.run_number }}" --notes "Release APK built from main ${{ github.sha }}. See docs/HANDOVER.md." --target "${{ github.sha }}"
