@@ -1,5 +1,6 @@
 import 'package:sqflite/sqflite.dart';
 
+import '../accounts/accounts_repository.dart';
 import '../db/database_helper.dart';
 
 class GlAccount {
@@ -230,11 +231,15 @@ class GlRepository {
   /// strings go to 1110 (Cash in Hand), everything else (bKash, Nagad,
   /// Rocket, Card, Bank, Cheque, ...) goes to 1120 (Bank / MFS Channels).
   static String payAcct(String method) {
-    final m = method.trim().toLowerCase();
-    if (m == 'cash' || m == 'notes' || m == 'counter' || m.isEmpty || m == 'cod' || m == 'cash on delivery') {
+    final raw = method.trim().toLowerCase();
+    if (raw == 'cash' || raw == 'notes' || raw == 'counter' || raw.isEmpty ||
+        raw == 'cod' || raw == 'cash on delivery') {
       return '1110';
     }
-    return '1120';
+    // kme_pay_acct normalizes free-text cash labels before choosing the
+    // control account; an unrecognized label follows the same Cash fallback.
+    // The explicit bank guard preserves desktop's Bank/other-channel rule.
+    return normalizeChannel(raw) == 'Cash' && !raw.contains('bank') ? '1110' : '1120';
   }
 
   /// Net DR-CR balance for one account over an optional date range --

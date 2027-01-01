@@ -6,17 +6,52 @@ import '../db/database_helper.dart';
 
 const accountChannels = ['Cash', 'Bank', 'bKash', 'Nagad', 'Rocket', 'Card', 'Cheque'];
 
-/// Any payment-method text -> exactly one channel (desktop kme_normalize_channel).
+/// Desktop's payment-label aliases.  The order of the substring rules is
+/// significant: for example, "নগদ (মোবাইল)" is Nagad while plain "নগদ" is
+/// Cash.  Keeping one canonicalizer also makes split-payment GL posting use
+/// the same channel as the account ledger.
+const _paymentAliases = <String, String>{
+  'cash': 'Cash', 'নগদ': 'Cash', 'নগদে': 'Cash', 'ক্যাশ': 'Cash', 'ক্যাশ টাকা': 'Cash', 'নগদ টাকা': 'Cash',
+  'bank': 'Bank', 'ব্যাংক': 'Bank', 'ব্যাঙ্ক': 'Bank', 'bank transfer': 'Bank', 'bank/transfer': 'Bank',
+  'ব্যাংক ট্রান্সফার': 'Bank', 'transfer': 'Bank', 'online transfer': 'Bank', 'online': 'Bank', 'অনলাইন': 'Bank',
+  'eft': 'Bank', 'npsb': 'Bank', 'rtgs': 'Bank', 'beftn': 'Bank', 'deposit': 'Bank', 'ব্যাংক জমা': 'Bank',
+  'bkash': 'bKash', 'বিকাশ': 'bKash', 'বিকাশ (bkash)': 'bKash',
+  'nagad': 'Nagad', 'নগদ (মোবাইল)': 'Nagad', 'নগদ মোবাইল': 'Nagad', 'নগদ-মোবাইল': 'Nagad',
+  'নগদ(মোবাইল)': 'Nagad', 'নগদ মোবাইল ব্যাংকিং': 'Nagad', 'mob. nagad': 'Nagad',
+  'rocket': 'Rocket', 'রকেট': 'Rocket',
+  'card': 'Card', 'pos': 'Card', 'কার্ড': 'Card', 'card / pos': 'Card', 'card/pos': 'Card', 'কার্ড / পিওএস': 'Card',
+  'cheque': 'Cheque', 'check': 'Cheque', 'চেক': 'Cheque',
+  'due': 'Due', 'credit': 'Due', 'unpaid': 'Due', 'baki': 'Due', 'bakí': 'Due', 'বাকি': 'Due', 'বাকী': 'Due',
+};
+
+String _canonicalPaymentLabel(String value) {
+  final lower = value.toLowerCase();
+  final compact = lower.replaceAll(RegExp(r'\s+'), ' ');
+  final exact = _paymentAliases[lower] ?? _paymentAliases[compact];
+  if (exact != null) return exact;
+  const rules = <(String, String)>[
+    ('মোবাইল', 'Nagad'), ('ব্যাংক', 'Bank'), ('বিকাশ', 'bKash'), ('রকেট', 'Rocket'),
+    ('নগদ', 'Cash'), ('ক্যাশ', 'Cash'), ('চেক', 'Cheque'), ('কার্ড', 'Card'),
+    ('bkash', 'bKash'), ('nagad', 'Nagad'), ('rocket', 'Rocket'),
+    ('cheq', 'Cheque'), ('check', 'Cheque'), ('card', 'Card'), ('pos', 'Card'),
+    ('eft', 'Bank'), ('npsb', 'Bank'), ('rtgs', 'Bank'), ('beftn', 'Bank'),
+    ('transfer', 'Bank'), ('bank', 'Bank'), ('cash', 'Cash'),
+    ('due', 'Due'), ('credit', 'Due'), ('unpaid', 'Due'), ('বাকি', 'Due'),
+  ];
+  for (final rule in rules) {
+    if (lower.contains(rule.$1)) return rule.$2;
+  }
+  return value;
+}
+
+/// Any payment-method text -> exactly one channel (desktop
+/// kme_canon_payment_label + kme_normalize_channel). Unknown labels retain
+/// the desktop fallback of Cash for account-ledger purposes.
 String normalizeChannel(Object? raw) {
-  final s = '${raw ?? ''}'.trim().toLowerCase();
-  if (s.isEmpty) return 'Cash';
-  if (s.contains('bkash') || s.contains('বিকাশ')) return 'bKash';
-  if (s.contains('nagad')) return 'Nagad';
-  if (s.contains('rocket') || s.contains('রকেট')) return 'Rocket';
-  if (s.contains('cheque') || s.contains('check')) return 'Cheque';
-  if (s.contains('card') || s.contains('pos')) return 'Card';
-  if (s.contains('bank') || s.contains('mfs') || s.contains('transfer')) return 'Bank';
-  return 'Cash';
+  final value = '${raw ?? ''}'.trim();
+  if (value.isEmpty) return 'Cash';
+  final canonical = _canonicalPaymentLabel(value);
+  return accountChannels.contains(canonical) ? canonical : 'Cash';
 }
 
 /// 'Cash (1,000) + bKash (500)' -> {Cash: 1000, bKash: 500}; plain method -> whole amount.

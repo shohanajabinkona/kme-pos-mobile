@@ -169,7 +169,10 @@ class SaleRepository {
         gl = gl ?? GlRepository(),
         storeCredits = storeCredits ?? StoreCreditRepository(),
         membership = membership ?? MembershipRepository(),
-        dueRepository = dueRepository ?? DueRepository();
+        dueRepository = dueRepository ?? DueRepository(
+          gl: gl ?? GlRepository(),
+          vatProfiles: vatProfiles ?? VatProfileRepository(),
+        );
 
   Future<Database> get _db async => DatabaseHelper.instance.database;
 
@@ -516,24 +519,20 @@ class SaleRepository {
           await txn.update('sales', {'gl_posted': 1}, where: 'id = ?', whereArgs: [saleId]);
         }
         if (settlement.appliedDue > 0.004) {
-          final dueGlLines = <GlLineInput>[
-            if (settlement.due1 > 0.004)
-              GlLineInput(accountCode: GlRepository.payAcct(paymentMethod), debit: settlement.due1, memo: 'Due collected - $paymentMethod'),
-            if (settlement.due2 > 0.004 && paymentMethod2 != null)
-              GlLineInput(accountCode: GlRepository.payAcct(paymentMethod2), debit: settlement.due2, memo: 'Due collected - $paymentMethod2'),
-            GlLineInput(accountCode: '1210', credit: settlement.appliedDue, memo: 'Customer due cleared'),
-          ];
-          await gl.postWithExecutor(
+          final dueGlResult = await dueRepository.postDueGlWithExecutor(
             txn,
-            jdate: dateStr.substring(0, 10),
-            period: dateStr.substring(0, 7),
-            srcType: 'DUE',
-            srcNo: dueReceiptNo,
-            description: 'Due receipt $dueReceiptNo - $name',
-            lines: dueGlLines,
+            receiptNo: dueReceiptNo,
+            date: dateStr,
+            customerName: name,
+            amountPaid: settlement.appliedDue,
+            paymentMethod: settlement.duePaymentMethod,
+            dueDiscount: 0,
             createdBy: createdBy,
-            note: 'Checkout settlement with $billNo',
+            glRepository: gl,
           );
+          if (!dueGlResult.ok) {
+            throw StateError('Due GL posting failed; checkout rolled back: ${dueGlResult.message}');
+          }
         }
         // A failed GL post (should only happen if the chart of accounts
         // itself was somehow corrupted) does NOT roll back the sale --

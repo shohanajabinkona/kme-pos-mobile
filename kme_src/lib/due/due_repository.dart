@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import '../accounts/accounts_repository.dart';
 import '../common/ledger.dart';
 import '../common/date_range.dart';
 import '../common/party_due.dart';
@@ -7,6 +8,7 @@ import 'package:sqflite/sqflite.dart';
 
 import '../accounting/gl_repository.dart';
 import '../db/database_helper.dart';
+import '../vat/vat_profile_repository.dart';
 
 class DuePartyRow {
   final String partyKey;
@@ -57,6 +59,13 @@ class DueInvoiceRow {
 /// is called out so it isn't mistaken for an oversight once a real
 /// migration/import feature exists.
 class DueRepository {
+  final GlRepository gl;
+  final VatProfileRepository vatProfiles;
+
+  DueRepository({GlRepository? gl, VatProfileRepository? vatProfiles})
+      : gl = gl ?? GlRepository(),
+        vatProfiles = vatProfiles ?? VatProfileRepository();
+
   Future<Database> get _db async => DatabaseHelper.instance.database;
 
   Future<List<DuePartyRow>> listWithDue({String? from, String? to, String q = ''}) async {
@@ -201,6 +210,73 @@ class DueRepository {
     return result;
   }
 
+  /// Posts the desktop kme_post_due_gl journal for an already-created
+  /// collection. Split tenders are parsed into their individual channels;
+  /// any paid remainder that the free-text method cannot explain is treated
+  /// as advance/store credit (1220), exactly as on desktop. The returned
+  /// result must be checked by the caller so a rejected journal cannot be
+  /// mistaken for a successful posting.
+  Future<GlPostResult> postDueGlWithExecutor(
+    DatabaseExecutor txn, {
+    required String receiptNo,
+    required String date,
+    required String customerName,
+    required double amountPaid,
+    required String paymentMethod,
+    required double dueDiscount,
+    String createdBy = 'mobile',
+    GlRepository? glRepository,
+  }) {
+    final paid = double.parse(amountPaid.toStringAsFixed(2));
+    final discount = double.parse(dueDiscount.toStringAsFixed(2));
+    final split = parseSplit(paymentMethod, paid);
+    final lines = <GlLineInput>[];
+    var parsedTotal = 0.0;
+    for (final entry in split.entries) {
+      final value = double.parse(entry.value.toStringAsFixed(2));
+      if (value <= 0) continue;
+      // Keep every positive parsed component in the residual calculation;
+      // GlRepository applies the desktop's near-zero line cleanup later.
+      parsedTotal = double.parse((parsedTotal + value).toStringAsFixed(2));
+      lines.add(GlLineInput(
+        accountCode: GlRepository.payAcct(entry.key),
+        debit: value,
+        memo: 'Due collected - ${entry.key}',
+      ));
+    }
+    final residual = double.parse((paid - parsedTotal).toStringAsFixed(2));
+    if (residual > 0.004) {
+      lines.add(GlLineInput(
+        accountCode: '1220',
+        debit: residual,
+        memo: 'Advance / store credit applied',
+      ));
+    }
+    if (discount > 0.004) {
+      lines.add(GlLineInput(
+        accountCode: '5210',
+        debit: discount,
+        memo: 'Due settlement discount',
+      ));
+    }
+    lines.add(GlLineInput(
+      accountCode: '1210',
+      credit: double.parse((paid + discount).toStringAsFixed(2)),
+      memo: 'Customer due cleared',
+    ));
+    return (glRepository ?? gl).postWithExecutor(
+      txn,
+      jdate: date.substring(0, 10),
+      period: date.substring(0, 7),
+      srcType: 'DUE',
+      srcNo: receiptNo,
+      description: 'Due receipt $receiptNo - $customerName',
+      lines: lines,
+      createdBy: createdBy,
+      note: 'collected ${paid.toStringAsFixed(2)} + waived ${discount.toStringAsFixed(2)}',
+    );
+  }
+
   /// Records a due collection -- inserts into customer_due_collections,
   /// the SAME table/flow the desktop Due Manager uses, so the Phase A
   /// trg_party_due_cdc_ins trigger updates party_due_rollup.collected_amt
@@ -239,6 +315,7 @@ class DueRepository {
     if (phone.isEmpty && name.isEmpty) {
       throw ArgumentError('Customer name or phone is required');
     }
+    final autoPostGl = (await vatProfiles.load()).autoPostGl;
 
     await db.transaction((txn) async {
       final openRows = await openInvoicesWithExecutor(txn, phone: phone, name: name);
@@ -304,23 +381,23 @@ class DueRepository {
         },
       );
 
-      final lines = <GlLineInput>[
-        if (paid > 0.004) GlLineInput(accountCode: GlRepository.payAcct(paymentMethod), debit: paid, memo: 'Due collected - $paymentMethod'),
-        if (disc > 0.004) GlLineInput(accountCode: '5210', debit: disc, memo: 'Due settlement discount'),
-        GlLineInput(accountCode: '1210', credit: double.parse((paid + disc).toStringAsFixed(2)), memo: 'Customer due cleared'),
-      ];
-      if (lines.length > 1) {
-        await GlRepository().postWithExecutor(
+      if (autoPostGl) {
+        final glResult = await postDueGlWithExecutor(
           txn,
-          jdate: dateStr.substring(0, 10),
-          period: dateStr.substring(0, 7),
-          srcType: 'DUE',
-          srcNo: receiptNo,
-          description: 'Due receipt $receiptNo - $name',
-          lines: lines,
+          receiptNo: receiptNo,
+          date: dateStr,
+          customerName: name,
+          amountPaid: paid,
+          paymentMethod: paymentMethod,
+          dueDiscount: disc,
           createdBy: createdBy,
-          note: 'collected ${paid.toStringAsFixed(2)} + waived ${disc.toStringAsFixed(2)}',
         );
+        if (!glResult.ok) {
+          // A receipt without its journal is not a successful mobile
+          // collection. Throwing here rolls back the receipt, ledger entry,
+          // rollup changes, and any partial journal together.
+          throw StateError('Due GL posting failed; collection rolled back: ${glResult.message}');
+        }
       }
     });
   }
