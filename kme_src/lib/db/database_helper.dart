@@ -57,7 +57,7 @@ class DatabaseHelper {
 
     final db = await openDatabase(
       dbPath,
-      version: 2,
+      version: 3,
       onConfigure: (db) async {
         // same WAL intent as the desktop app (kme.py opens connections
         // with WAL mode for concurrent reader/writer access)
@@ -78,8 +78,12 @@ class DatabaseHelper {
         await DemoStockRepository.seedInto(db); // desktop-style starter stock (Clear Demo removes it)
       },
       onUpgrade: (db, oldVersion, newVersion) async {
-        if (oldVersion < 2) {
+        // Reinstalling the schema's triggers is idempotent and also applies
+        // the narrow EOD cash-over guard exception to existing v2 databases.
+        if (oldVersion < 3) {
           await _repairDesktopObjects(db);
+        }
+        if (oldVersion < 2) {
           await db.insert(
             'meta',
             {'key': 'input_vat_rate', 'value': '0'},
@@ -125,10 +129,10 @@ class DatabaseHelper {
     await _installSearchObjects(db, statements);
   }
 
-  /// Upgrades the v1 mobile database without replaying table creation or
+  /// Upgrades older mobile databases without replaying table creation or
   /// seeds. Reinstalling trigger definitions is idempotent and also fixes
-  /// the v1 financial rollup omissions. FTS objects use the same optional
-  /// installation path as a fresh install.
+  /// historical financial rollup/guard omissions. FTS objects use the same
+  /// optional installation path as a fresh install.
   Future<void> _repairDesktopObjects(Database db) async {
     final schemaSql = await rootBundle.loadString('assets/schema.sql');
     final statements = _splitStatements(schemaSql)

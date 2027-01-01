@@ -11,6 +11,7 @@ import 'package:kme_pos_mobile/eod/eod_repository.dart';
 import 'package:kme_pos_mobile/eod/eod_screen.dart';
 import 'package:kme_pos_mobile/inventory/product_repository.dart';
 import 'package:kme_pos_mobile/purchase/grn_repository.dart';
+import 'package:sqflite/sqflite.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 void main() {
@@ -118,6 +119,59 @@ void main() {
     check((dsEx.first['c'] as int) == 1, 'DS variance is in direct_sell_expenses');
     check(((await db.rawQuery('SELECT COUNT(*) c FROM expenses')).first['c'] as int) == exBefore, 'main expenses untouched by DS variance');
     expect(problems, isEmpty, reason: problems.join('; '));
+  });
+
+  test('EOD cash over uses a guarded contra-expense in both isolated tracks', () async {
+    final repo = EodRepository();
+    final db = await DatabaseHelper.instance.database;
+    const day = '2027-01-03';
+    const mainKey = 'VAR_2027-01-03_STOCK_SELL_Cash';
+
+    expect(await repo.postVariance(day, 'STOCK_SELL', 'Cash', 90), isTrue);
+    final expense = (await db.query('expenses', where: 'ref_no=?', whereArgs: [mainKey])).single;
+    expect(expense['amount'], -90);
+    expect(expense['base_amount'], -90);
+    final payment = (await db.query(
+      'expense_payments',
+      where: 'expense_id=?',
+      whereArgs: [expense['id']],
+    )).single;
+    expect(payment['amount'], -90);
+    expect((await repo.systemChannels(day, 'STOCK_SELL'))['Cash']!.net, 90);
+    expect(await repo.postVariance(day, 'STOCK_SELL', 'Cash', 90), isFalse);
+
+    final mainExpenseCount = (await db.rawQuery('SELECT COUNT(*) c FROM expenses')).first['c'];
+    expect(await repo.postVariance(day, 'DIRECT_SELL', 'Cash', 25), isTrue);
+    final dsExpense = (await db.query(
+      'direct_sell_expenses',
+      where: "date=? AND category='Cash Over (AUTO)'",
+      whereArgs: [day],
+    )).single;
+    expect(dsExpense['amount'], -25);
+    expect((await db.rawQuery('SELECT COUNT(*) c FROM expenses')).first['c'], mainExpenseCount);
+    expect((await repo.systemChannels(day, 'DIRECT_SELL'))['Cash']!.net, 25);
+
+    // The exception is deliberately narrow: an ordinary negative expense is
+    // still refused by the financial amount guard.
+    await expectLater(
+      db.insert('expenses', {
+        'date': day,
+        'category': 'Ordinary negative',
+        'amount': -1,
+        'payment_method': 'Cash',
+        'description': 'must be refused',
+        'voucher_no': 'ordinary-negative',
+        'payee': 'QA',
+        'ref_no': 'ordinary-negative',
+        'base_amount': -1,
+        'tax_amount': 0,
+        'status': 'Paid',
+        'paid_amount': 1,
+        'recurring': 'No',
+        'source': 'USER',
+      }),
+      throwsA(isA<DatabaseException>()),
+    );
   });
 
   testWidgets('EOD screen: tabs, channels, enter actual, run checks, DS track', (t) async {

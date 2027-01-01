@@ -169,7 +169,9 @@ class EodRepository {
     return n > 0;
   }
 
-  /// Cash short = expense, cash over = negative expense (desktop wording).
+  /// Cash short = expense, cash over = signed contra-expense (desktop
+  /// wording). The schema permits that negative sign only for the narrowly
+  /// identified AUTO_RECONCILE cash-over rows; ordinary amounts stay guarded.
   /// Main track writes `expenses` + `expense_payments`; Direct Sell writes
   /// only `direct_sell_expenses` -- never the main books.
   Future<bool> postVariance(String day, String track, String ch, double variance) async {
