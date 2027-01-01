@@ -52,12 +52,13 @@ The following commits are retained on the current branch. Earlier commits are hi
 | `f353530` | Ported the three financial report calculations and added focused fixtures; the first run exposed the old VAT-blind P&L assertion. |
 | `3d62bd7` | Made the real-checkout regression assert the desktop output-VAT adjustment (`-6.98`, net `-76.98`). CI run `53145898904` passed. |
 | `074028a` | Covered recognized split-tender fallback and the desktop `rollup_v2` KPI path. CI run `53146216762` passed. |
+| `c22116f` | Recorded the three completed report audits and added real-render coverage for `dashboard`, `warranty_mgmt`, and `ds_recon`. CI run `53146594672` passed. |
 
 ## Verification limits and remaining work
 
 - Local SQLite validators passed: 392 splitter statements, financial-trigger regressions, new-schema regressions, the focused EOD guard probe, and the independent financial-report fixture replay (`/tmp/kme_financial_reports_probe.py`).
 - `test/financial_reports_parity_test.dart` covers legacy JSON, ex-VAT item sales, return cost reversal, split tenders, service parts, Direct Sell effects, AMC, tax/VAT, and both direct and `rollup_v2` daily-income paths. Its expected totals are daily inflow `410.00`/surplus `290.00`, item profit `115.00`, and final P&L `557.00`.
-- Latest Flutter QA run `53146216762` passed analyzer and the complete test suite; the preceding `53145898904` run also passed before the final edge-case refinement.
+- Flutter QA runs `53145898904`, `53146216762`, and `53146594672` passed analyzer and the complete test suite for their respective trees. Later documentation/test-only checkpoints are checked independently; run IDs are evidence for their respective trees, not every historical commit independently.
 - No local Flutter/Dart SDK or device/APK verification is claimed. The successful checks are the listed GitHub Actions runs and SQLite probes, not a device or release-build test.
 - The three catalog entries without a SQL runner are intentional screen-backed entries: `dashboard`, `warranty_mgmt`, and `ds_recon`; they are not missing reports. The catalog still contains all 50 entries, and `reports_test.dart` explicitly checks those screen callbacks.
 - Remaining focused work: Direct Sell/store-credit isolation and real upgraded-database/device/APK verification. The three report formula audits above are complete for the tested fixture/tree.

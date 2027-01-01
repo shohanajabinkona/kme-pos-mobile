@@ -141,10 +141,10 @@ void main() {
   });
 
   testWidgets('screen-backed reports open their real screens', (t) async {
-    final screens = <String, Widget>{
-      'dashboard': const ReportsScreen(),
-      'warranty_mgmt': const WarrantyScreen(),
-      'ds_recon': const DirectSellReconciliationScreen(),
+    final screens = <String, Type>{
+      'dashboard': ReportsScreen,
+      'warranty_mgmt': WarrantyScreen,
+      'ds_recon': DirectSellReconciliationScreen,
     };
     for (final id in screens.keys) {
       final report = reportCatalog.firstWhere((d) => d.id == id);
@@ -152,6 +152,7 @@ void main() {
       await t.pumpWidget(MaterialApp(home: report.open!()));
       await settle(t, rounds: 2);
       expect(find.byType(Scaffold), findsOneWidget, reason: '$id should render its real screen');
+      expect(find.byType(screens[id]!), findsOneWidget, reason: '$id should open ${screens[id]}');
       expect(t.takeException(), isNull, reason: '$id screen initialization should not throw');
     }
   });
