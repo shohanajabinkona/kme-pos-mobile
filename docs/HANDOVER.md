@@ -1,7 +1,7 @@
 # KME POS Mobile — Handover / Closing Document
 
 Read this first. It lets a new developer or AI agent understand the whole project and continue it.
-Last updated: 2027-01-01. State: active parity branch; latest listed CI runs pass, but device/APK verification is not claimed. See `docs/PARITY_COMPARISON.md` for the binding owner policy and completed-work comparison log.
+Last updated: 2027-01-01. State: active parity branch; real-entry QA passed at code checkpoint `7c4f182` (run `53157665360`), but device/APK verification is not claimed and the licensed APK build still requires the `KME8_LICENSE_SECRET` repository secret. See `docs/PARITY_COMPARISON.md` for the binding owner policy and completed-work comparison log.
 
 ## 1. What this is
 Android (Flutter/Dart, Material 3) port of the desktop **KME POS** (`kme_pos_2026_FINAL_v7_68.py`, Python/Tkinter/SQLite). Data is a **local SQLite database on the phone** (works offline). Owner: Shojib (Bangla/Banglish speaker; UI text is Bangla + English). Rule from the owner: desktop v7.68 is the baseline for logic, formulas, and calculations; correct APK-only logic and options are retained, and **no form, sub-form, window, module, or option may be removed**. See `docs/PARITY_COMPARISON.md` for differences and verification.
@@ -68,6 +68,8 @@ Pattern used everywhere: a `*_repository.dart` (all SQL + business rules, unit-t
 The owner's rule: **every form is tested with real entries through the real repositories/screens, checking it saves, balances, and is bug-free.** `kme_src/test/*_test.dart`: forms, billing, GRN (+ payments + import from Excel/CSV/real PDF), DS money, DS reconciliation (+ purchase panel + return effects), accounts, GL, EOD, staff, menu, print/find, date filters, floating button, tools, sync. The CI job runs the complete suite; do not hard-code a test count in this handover.
 Test patterns that avoid hangs: use `sqflite_common_ffi` with `DatabaseHelper.testPath`; open/seed the DB with `t.runAsync` *before* pumping widgets; use a `settle` helper (real delay + pump); tall test surface; call a button's `onPressed!()` when a tap misses; pump `SizedBox.shrink()` + 1s at the end to dispose tickers; dispose controllers in `State.dispose`.
 
+`kme_src/test/real_entry_service_screens_test.dart` extends this rule to the remaining Inventory edit, AMC contract/payment/visit, Repair intake/detail/stock-part, Accounting journal/opening/stock-take, and Billing manual-scanner windows. These tests enter through the real widgets and read the resulting SQLite rows; only the scanner platform contract is mocked, not the manual-entry or save logic.
+
 ## 7. Cloud sync
 `lib/sync/sync_engine.dart` ports the desktop `kme_cloud_sync.py` wire protocol (server: `KME_Cloud_Server`, Flask, `/api/device/register`, `/api/sync/push`, `/api/sync/pull`, `/api/status`).
 - SQLite triggers (`_sync_trg_*`) queue each insert/update/delete into `_sync_outbox`; a 10 s timer (app open) pushes, then pulls other counters' changes (`_sync_state.pulled_seq`).
@@ -83,6 +85,8 @@ Camera barcode scanning · WiFi/Bluetooth printers (A4/80mm/58mm) · WhatsApp sh
 - Focused Direct Sell isolation and store-credit probes/tests.
 - Completed: `daily_income`, `pnl`, and `item_profit` now use the v7.68 calculation paths, with fixtures in `kme_src/test/financial_reports_parity_test.dart` and comparison notes in `docs/PARITY_COMPARISON.md`. The three screen-backed catalog entries remain intentional, not missing reports.
 - Completed: the real-widget open/render audit for all registered screens, all 50 report destinations, detail navigation, and tabbed screens is in `kme_src/test/screen_audit_test.dart`; findings and device limits are recorded in `docs/SCREEN_AUDIT.md`.
+- Completed: the additional real-entry screen/SQLite coverage listed in section 6 passed with the complete QA suite at code checkpoint `7c4f182` (run `53157665360`). Inventory edits now update existing product rows instead of deleting/reinserting them, preserving metadata and sales history.
+- Release blocker: add `KME8_LICENSE_SECRET` under GitHub Settings > Secrets and variables > Actions, then rerun the APK workflow. No licensed APK or GitHub Release has been produced yet; cancelled build checks are not successful builds.
 - Real-device fixes and background sync (WorkManager) remain separate from logic parity.
 - `docs/GAP_LIST_desktop_vs_mobile.md` is historical; use `docs/PARITY_COMPARISON.md` for current decisions and do not treat old missing-feature claims as permission to remove APK options.
 

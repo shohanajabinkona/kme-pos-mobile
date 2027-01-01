@@ -28,6 +28,18 @@ The test also has an inventory assertion that every page/report registered in `a
 - The scanner audit initially failed because `flutter test` has no Android camera implementation. Added test-only method/event-channel mocks with a valid fake view configuration. This verifies the real `ScanScreen` UI without claiming a physical-camera test; production scanner code was not changed for the mock.
 - The Opening/Stock tab test now waits for its real SQLite suggestion reads and flushes the test synchronization timer before disposal.
 
+## Real-entry expansion (code checkpoint `7c4f182`)
+
+`kme_src/test/real_entry_service_screens_test.dart` adds real-widget entry and SQLite read-back coverage for the remaining service windows:
+
+- Inventory product editing, including preservation of APK-only metadata and sales history.
+- AMC contract creation with an advance, payment receipt, and visit completion.
+- Repair ticket intake, work/detail saving, and adding a stock part with FIFO stock consumption and derived totals.
+- Accounting manual journal posting, opening balances, and a stock-take variance.
+- Billing manual scanner entry through the real scanner window, cart, checkout, and sale read-back.
+
+The new tests use a 390-logical-pixel-wide test surface. The scanner test mocks only the `mobile_scanner` Android platform contract; it does not claim a physical-camera test. The code checkpoint passed the complete QA suite in run `53157665360`.
+
 ## Verification and limits
 
 The audit is part of `.github/workflows/qa.yml`; see the branch's latest QA run for the result on the exact commit. The successful run also runs the existing repository, form, report, and regression tests.

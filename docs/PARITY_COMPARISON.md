@@ -31,6 +31,11 @@ Paths below are relative to `kme_src/` unless they name a document or commit.
 | `pnl` | `_kme_compute_profit_and_loss_uncached` plus Direct Sell, AMC, and tax wrappers: FIFO sold/returned cost, legacy JSON fallback, service revenue/parts, due discounts, and recorded tax adjustments. | `_runPnl` now assembles those calculations and adjustment rows in desktop order. It reads existing tables only; it does not post journals or capture VAT. The report retains its catalog entry/date filter and uses the desktop account/details/amount structure. | Adopt the desktop formulas; no report option was removed. VAT is deducted from P&L when present, so the older real-checkout fixture now asserts `-76.98`, not `-70.00`. | `lib/reports/report_catalog.dart` (`_runPnl`, `_dsReconTotals`, `_outputVat`, `_taxAdjustments`); `test/financial_reports_parity_test.dart`, `test/reports_test.dart`, `test/audit_flow_test.dart` | Fixture: net product sales 200.00, actual FIFO COGS 80.00, gross profit 390.00, final net profit 557.00. Flutter QA run `53146216762` passed. |
 | `item_profit` | `kme_items_in_range`: detail-backed FIFO aggregation, legacy JSON fallback, ex-VAT sales, original-invoice/product-cost fallback, and return reversal. | `_runItemProfit` now includes all of those sources and return adjustments while retaining the seven item-profit columns and the existing report entry. | Adopt the desktop calculation; retain the APK report's existing title and options. | `lib/reports/report_catalog.dart` (`_runItemProfit`); `test/financial_reports_parity_test.dart` | Fixture row after legacy sale and return: qty 2, sales 195.00, FIFO cost 80.00, profit 115.00, margin 59.0%. Flutter QA run `53146216762` passed. |
 
+## Real-entry fixes recorded in this pass
+
+- **Product edit preservation** — `lib/inventory/product_repository.dart`: existing product codes are updated instead of inserted with SQLite `REPLACE`. The old delete/reinsert behavior could erase APK-only metadata and conflict with the sales-history delete guard. New codes are still inserted normally; no form or option was removed. Verified by the real Inventory edit/screen test in `test/real_entry_service_screens_test.dart`, including retained category, barcode, tax/serial settings, and sales details. Code checkpoint `7c4f182`, QA run `53157665360`.
+- **Remaining screen entries** — `test/real_entry_service_screens_test.dart`: real-widget/SQLite coverage now includes AMC contract/payment/visit, Repair intake/detail/stock-part, Accounting manual journal/opening/stock-take, and Billing manual-scanner checkout. Stable keys were added to existing Accounting and Repair controls without changing their behavior. The same QA run passed; physical camera, printer, share/file-picker, live-sync, and device/APK verification remain explicitly unverified.
+
 ## Completed-work log
 
 The following commits are retained on the current branch. Earlier commits are historical checkpoints; each listed CI run verifies its respective tree, not every historical commit independently.
@@ -53,6 +58,8 @@ The following commits are retained on the current branch. Earlier commits are hi
 | `3d62bd7` | Made the real-checkout regression assert the desktop output-VAT adjustment (`-6.98`, net `-76.98`). CI run `53145898904` passed. |
 | `074028a` | Covered recognized split-tender fallback and the desktop `rollup_v2` KPI path. CI run `53146216762` passed. |
 | `c22116f` | Recorded the three completed report audits and added real-render coverage for `dashboard`, `warranty_mgmt`, and `ds_recon`. CI run `53146594672` passed. |
+| `696dbca` | Preserved product metadata and sales history during real Inventory edits by updating existing rows rather than using SQLite `REPLACE`. |
+| `51ff817`, `64f77fd`, `7c4f182` | Added real-entry screen/SQLite coverage for AMC, Repair, Accounting, and manual-scanner Billing flows; complete QA passed at `7c4f182` in run `53157665360`. |
 
 ## Verification limits and remaining work
 
@@ -62,5 +69,6 @@ The following commits are retained on the current branch. Earlier commits are hi
 - No local Flutter/Dart SDK or device/APK verification is claimed. The successful checks are the listed GitHub Actions runs and SQLite probes, not a device or release-build test.
 - The three catalog entries without a SQL runner are intentional screen-backed entries: `dashboard`, `warranty_mgmt`, and `ds_recon`; they are not missing reports. The catalog still contains all 50 entries, and `reports_test.dart` explicitly checks those screen callbacks.
 - The real-widget screen audit in `test/screen_audit_test.dart` covers all registered screens, all 50 report destinations, detail navigation, and tabbed screens. It found and fixed missing `TabController.dispose()` calls in Accounting/AMC/VAT and a narrow Repair-detail layout overflow; see `docs/SCREEN_AUDIT.md`.
+- The licensed APK build remains blocked because the repository secret `KME8_LICENSE_SECRET` is not set. No APK, uploaded artifact, or GitHub Release is claimed; cancelled build checks are not successful builds.
 - Remaining focused work: Direct Sell/store-credit isolation and real upgraded-database/device/APK verification. The three report formula audits above are complete for the tested fixture/tree.
 - `docs/HANDOVER.md` and `docs/GAP_LIST_desktop_vs_mobile.md` contain older v7.69/historical claims. Use this file and the current source/CI results as the current reference; do not use the old gap list as a reason to remove APK functionality.
