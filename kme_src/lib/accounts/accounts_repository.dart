@@ -235,7 +235,9 @@ class AccountsRepository {
     if (DateTime.tryParse(asOn) == null) return 'তারিখ ঠিক নয় (yyyy-MM-dd)';
     final db = await _db;
     await db.transaction((txn) async {
-      await txn.delete('kme_balance_events', where: "kind='ACCOUNT' AND party_key=? AND note LIKE 'OPENING%'", whereArgs: [channel]);
+      // The desktop triggers (kme_aob_insert/kme_aob_delete) maintain the
+      // balance-event history. Writing another event here would count the
+      // opening balance twice as soon as those triggers are installed.
       await txn.delete('account_opening_balances', where: 'channel=?', whereArgs: [channel]);
       await txn.insert('account_opening_balances', {
         'channel': channel,
@@ -243,13 +245,6 @@ class AccountsRepository {
         'as_on': asOn,
         'note': note,
         'updated_at': DateTime.now().toIso8601String(),
-      });
-      await txn.insert('kme_balance_events', {
-        'kind': 'ACCOUNT',
-        'party_key': channel,
-        'effective_date': asOn,
-        'delta': amount,
-        'note': 'OPENING $note',
       });
     });
     return null;
