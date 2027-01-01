@@ -146,7 +146,7 @@ void main() {
       // Symlink creation needs extra privileges on Windows CI.
       return;
     }
-    await File(link).createSymlink(DatabaseHelper.testPath);
+    await Link(link).create(DatabaseHelper.testPath);
     await expectLater(
       repository.restoreFromFile(link),
       throwsA(isA<BackupException>().having(
