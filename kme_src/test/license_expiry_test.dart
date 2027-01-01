@@ -9,6 +9,7 @@ import 'package:kme_pos_mobile/home/home_shell.dart';
 import 'package:kme_pos_mobile/license/kme8_license.dart';
 import 'package:kme_pos_mobile/license/license_screen.dart';
 import 'package:kme_pos_mobile/main.dart' as app;
+import 'package:kme_pos_mobile/sync/sync_engine.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 const _testSecret = 'unit-test-only-license-secret';
@@ -124,6 +125,38 @@ void main() {
     });
     expect(tester.takeException(), isNull);
 
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  });
+
+  testWidgets('hourly recheck opens Renew when a running license expires', (tester) async {
+    var now = DateTime(2027, 1, 1, 12);
+    final key = _key('2027-01-01');
+    await tester.runAsync(() async {
+      final db = await DatabaseHelper.instance.database;
+      await db.insert(
+        'sys_security',
+        {'id': 1, 'license_key': key, 'hw_hash': _deviceId, 'last_used_date': '2026-12-01'},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    });
+    await tester.pumpWidget(
+      app.KmePosApp(
+        licenseVerifier: (raw, device) => _verifyAt(raw, now, device: device),
+        deviceIdProvider: () async => _deviceId,
+      ),
+    );
+    await _settle(tester);
+    expect(find.byType(HomeShell), findsOneWidget);
+
+    now = DateTime(2027, 1, 2, 12);
+    await tester.pump(const Duration(hours: 1));
+    await _settle(tester);
+    expect(find.byType(LicenseScreen), findsOneWidget);
+    expect(find.byType(HomeShell), findsNothing);
+    expect(find.textContaining('মেয়াদ শেষ'), findsWidgets);
+
+    CloudSyncEngine.instance.stop();
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
   });
