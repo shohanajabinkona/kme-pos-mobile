@@ -428,6 +428,7 @@ class _PartPickerDialogState extends State<_PartPickerDialog> {
             Padding(
               padding: const EdgeInsets.all(12),
               child: TextField(
+                key: const ValueKey('repair-part-search'),
                 autofocus: true,
                 decoration: const InputDecoration(hintText: 'Search part/product…', prefixIcon: Icon(Icons.search)),
                 onChanged: (v) async {

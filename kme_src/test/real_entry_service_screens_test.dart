@@ -5,6 +5,8 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kme_pos_mobile/accounting/accounting_screen.dart';
+import 'package:kme_pos_mobile/accounting/gl_repository.dart';
 import 'package:kme_pos_mobile/amc/amc_screen.dart';
 import 'package:kme_pos_mobile/billing/sale_repository.dart';
 import 'package:kme_pos_mobile/db/database_helper.dart';
@@ -74,6 +76,15 @@ Future<void> selectTab(WidgetTester t, String label) async {
   await t.pump();
   await t.pumpAndSettle(const Duration(milliseconds: 100));
   await settle(t, rounds: 4);
+}
+
+Future<void> chooseAccount(WidgetTester t, int index, String code) async {
+  await t.tap(find.byKey(ValueKey('gl-account-$index')));
+  await t.pumpAndSettle();
+  final option = find.textContaining(code).last;
+  expect(option, findsOneWidget);
+  await t.tap(option);
+  await t.pumpAndSettle();
 }
 
 void main() {
@@ -187,9 +198,9 @@ void main() {
 
     await selectTab(t, 'Due Visits');
     expect(find.textContaining('Real AMC Client'), findsWidgets);
-    final done = find.widgetWithText(FilledButton, 'Done');
-    expect(done, findsOneWidget);
-    await t.tap(done);
+    final doneButtons = find.widgetWithText(FilledButton, 'Done');
+    expect(doneButtons, findsNWidgets(2));
+    await t.tap(doneButtons.first);
     await settle(t, rounds: 4);
     await t.enterText(field('Technician name'), 'Real AMC Technician');
     await tapDialogButton(t, 'Mark Done');
@@ -266,7 +277,7 @@ void main() {
     await t.ensureVisible(addPart);
     await t.tap(addPart);
     await settle(t, rounds: 6);
-    final pickerField = find.descendant(of: find.byType(Dialog), matching: find.byType(TextField)).first;
+    final pickerField = find.byKey(const ValueKey('repair-part-search'));
     await t.enterText(pickerField, 'RE-REPAIR-PART');
     await settle(t, rounds: 5);
     final part = find.text('Real Repair Part');
@@ -296,6 +307,85 @@ void main() {
       expect((rows.first['parts_total'] as num).toDouble(), 300);
       expect((rows.first['final_amount'] as num).toDouble(), 500);
       expect((rows.first['due_amount'] as num).toDouble(), 450);
+    });
+    expect(t.takeException(), isNull);
+    await disposeScreen(t);
+  });
+
+  testWidgets('Accounting journal, opening balances and stock take save real rows', (t) async {
+    await pumpScreen(t, const AccountingScreen());
+    await selectTab(t, 'New Entry');
+    await t.enterText(find.byKey(const ValueKey('gl-description')), 'Real manual GL entry');
+    await chooseAccount(t, 0, '1110');
+    await chooseAccount(t, 1, '3110');
+    await t.enterText(find.byKey(const ValueKey('gl-amount-0')), '100');
+    await t.enterText(find.byKey(const ValueKey('gl-amount-1')), '100');
+    await t.enterText(find.byKey(const ValueKey('gl-memo-0')), 'Real cash debit');
+    await t.enterText(find.byKey(const ValueKey('gl-memo-1')), 'Real equity credit');
+    final credit = find.descendant(of: find.byType(ToggleButtons).at(1), matching: find.text('Cr'));
+    expect(credit, findsOneWidget);
+    await t.tap(credit);
+    await t.pump();
+    final post = find.byKey(const ValueKey('gl-post'));
+    await t.ensureVisible(post);
+    await t.tap(post);
+    await settle(t, rounds: 15);
+
+    late int manualJournalId;
+    await t.runAsync(() async {
+      final d = await db();
+      final journals = await d.query('kme_gl_journal', where: 'description=?', whereArgs: ['Real manual GL entry']);
+      expect(journals, hasLength(1));
+      manualJournalId = journals.first['id'] as int;
+      expect(journals.first['status'], 'POSTED');
+      final lines = await d.query('kme_gl_line', where: 'journal_id=?', whereArgs: [manualJournalId]);
+      expect(lines, hasLength(2));
+      expect(lines.fold<double>(0, (sum, row) => sum + (row['debit'] as num).toDouble()), 100);
+      expect(lines.fold<double>(0, (sum, row) => sum + (row['credit'] as num).toDouble()), 100);
+      expect(lines.map((row) => row['account_code']).toSet().containsAll({'1110', '3110'}), isTrue);
+    });
+
+    await selectTab(t, 'Opening/Stock');
+    await settle(t, rounds: 15);
+    await t.enterText(find.byKey(const ValueKey('open-stock')), '1000');
+    await t.enterText(find.byKey(const ValueKey('open-ar')), '200');
+    await t.enterText(find.byKey(const ValueKey('open-cash')), '300');
+    await t.enterText(find.byKey(const ValueKey('open-bank')), '100');
+    await t.enterText(find.byKey(const ValueKey('open-ap')), '400');
+    final postOpening = find.byKey(const ValueKey('open-post'));
+    await t.ensureVisible(postOpening);
+    await t.tap(postOpening);
+    await settle(t, rounds: 15);
+    await t.runAsync(() async {
+      final d = await db();
+      final journals = await d.query('kme_gl_journal', where: "src_type='OPENING'");
+      expect(journals, hasLength(1));
+      final lines = await d.query('kme_gl_line', where: 'journal_id=?', whereArgs: [journals.first['id']]);
+      expect(lines.fold<double>(0, (sum, row) => sum + (row['debit'] as num).toDouble()),
+          lines.fold<double>(0, (sum, row) => sum + (row['credit'] as num).toDouble()));
+      expect(lines.any((row) => row['account_code'] == '1310' && (row['debit'] as num).toDouble() == 1000), isTrue);
+    });
+
+    late double book;
+    await t.runAsync(() async {
+      book = await GlRepository().balance('1310');
+    });
+    await settle(t, rounds: 8);
+    await t.enterText(find.byKey(const ValueKey('st-physical')), (book + 125).toStringAsFixed(2));
+    await t.enterText(field('Reason'), 'Real stock-take reason');
+    final postStockTake = find.byKey(const ValueKey('st-post'));
+    await t.ensureVisible(postStockTake);
+    await t.tap(postStockTake);
+    await settle(t, rounds: 15);
+    await t.runAsync(() async {
+      final d = await db();
+      final journals = await d.query('kme_gl_journal', where: "src_type='STOCK_TAKE'");
+      expect(journals, hasLength(1));
+      final lines = await d.query('kme_gl_line', where: 'journal_id=?', whereArgs: [journals.first['id']]);
+      expect(lines, hasLength(2));
+      expect(lines.fold<double>(0, (sum, row) => sum + (row['debit'] as num).toDouble()), 125);
+      expect(lines.fold<double>(0, (sum, row) => sum + (row['credit'] as num).toDouble()), 125);
+      expect(await GlRepository().balance('1310'), book + 125);
     });
     expect(t.takeException(), isNull);
     await disposeScreen(t);

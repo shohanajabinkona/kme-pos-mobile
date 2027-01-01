@@ -335,6 +335,7 @@ class _NewJournalTabState extends State<_NewJournalTab> {
         child: Column(
           children: [
             DropdownButtonFormField<String>(
+              key: ValueKey('gl-account-$i'),
               initialValue: l.accountCode.isEmpty ? null : l.accountCode,
               decoration: const InputDecoration(labelText: 'Account'),
               isExpanded: true,
@@ -347,6 +348,7 @@ class _NewJournalTabState extends State<_NewJournalTab> {
               children: [
                 Expanded(
                   child: TextField(
+                    key: ValueKey('gl-amount-$i'),
                     controller: l.amountCtl,
                     keyboardType: const TextInputType.numberWithOptions(decimal: true),
                     decoration: const InputDecoration(labelText: 'Amount'),
@@ -362,7 +364,7 @@ class _NewJournalTabState extends State<_NewJournalTab> {
                   IconButton(icon: const Icon(Icons.close), onPressed: () => setState(() => _lines.removeAt(i))),
               ],
             ),
-            TextField(controller: l.memoCtl, decoration: const InputDecoration(labelText: 'Memo (optional)')),
+            TextField(key: ValueKey('gl-memo-$i'), controller: l.memoCtl, decoration: const InputDecoration(labelText: 'Memo (optional)')),
           ],
         ),
       ),
@@ -376,7 +378,7 @@ class _NewJournalTabState extends State<_NewJournalTab> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          TextField(controller: _descCtl, decoration: const InputDecoration(labelText: 'Description*')),
+          TextField(key: const ValueKey('gl-description'), controller: _descCtl, decoration: const InputDecoration(labelText: 'Description*')),
           const SizedBox(height: 8),
           const Text('Lines (মোট Dr = মোট Cr হতে হবে)', style: TextStyle(fontWeight: FontWeight.bold)),
           for (int i = 0; i < _lines.length; i++) _lineRow(_lines[i], i),
@@ -387,6 +389,7 @@ class _NewJournalTabState extends State<_NewJournalTab> {
           ),
           const SizedBox(height: 8),
           FilledButton(
+            key: const ValueKey('gl-post'),
             onPressed: _busy ? null : _post,
             child: _busy ? const CircularProgressIndicator() : const Text('Post Journal'),
           ),
