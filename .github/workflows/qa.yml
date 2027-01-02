@@ -1,0 +1,72 @@
+name: QA - real form entries
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+on:
+  workflow_dispatch: {}
+  push:
+    # Run the restored source tests on Arena's active branch as well as the
+    # original QA line. The workflow is intentionally not gated to main.
+    branches: [ qa/**, arena/** ]
+
+jobs:
+  qa:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+      - name: SQLite for desktop test runner
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - name: Create skeleton and drop in source
+        run: |
+          flutter create --platforms=android --org com.kmesoftware kme_pos_mobile
+          cp kme_src/pubspec.yaml kme_pos_mobile/pubspec.yaml
+          rm -rf kme_pos_mobile/assets kme_pos_mobile/lib kme_pos_mobile/test
+          cp -r kme_src/assets kme_pos_mobile/assets
+          cp -r kme_src/lib kme_pos_mobile/lib
+          cp -r kme_src/test kme_pos_mobile/test
+      - name: pub get
+        working-directory: kme_pos_mobile
+        run: flutter pub get
+      - name: Analyze (compile errors)
+        working-directory: kme_pos_mobile
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings 2>&1 | tee /tmp/analyze.txt; ! grep -E "^\s+error" /tmp/analyze.txt
+      - name: Real-entry form tests
+        working-directory: kme_pos_mobile
+        run: |
+          set -o pipefail
+          timeout 840 flutter test --reporter expanded --timeout 60s 2>&1 | tee /tmp/kme-test.log
+      # The sandbox cannot download GitHub's log blobs. Keep a temporary
+      # diagnostic comment on this source PR so failed CI output is readable.
+      - name: Publish failure diagnostics
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "## Flutter QA diagnostics"
+            echo "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo "### Analyzer errors"
+            grep -n -B 4 -A 12 -E '^\s+error|error •' /tmp/analyze.txt 2>/dev/null || true
+            echo "### Analyzer tail"
+            tail -n 80 /tmp/analyze.txt 2>/dev/null || true
+            echo "### Tests"
+            # Include early exceptions as well as the final summary; a plain
+            # tail loses the account/EOD failures when the suite is verbose.
+            grep -n -B 12 -A 35 -E 'EXCEPTION CAUGHT|Test failed|Expected:|FAIL |DatabaseException|TestFailure' /tmp/kme-test.log 2>/dev/null || true
+            echo "### Test tail"
+            tail -n 100 /tmp/kme-test.log 2>/dev/null || true
+          } > /tmp/kme-diagnostics.md
+          jq -Rs '{body: .}' /tmp/kme-diagnostics.md > /tmp/kme-diagnostics.json
+          curl --fail-with-body -sS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/shohanajabinkona/kme-pos-mobile/issues/1/comments" \
+            --data-binary @/tmp/kme-diagnostics.json
